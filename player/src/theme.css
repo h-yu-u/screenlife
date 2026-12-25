@@ -129,6 +129,29 @@
 .caption-in {
   animation: caption-in 0.25s ease-out;
 }
+@keyframes caption-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+.caption-leaving {
+  animation: caption-out 0.25s ease-in forwards;
+}
+/* desktop / shutdown screen fading up from black */
+@keyframes scene-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.scene-in {
+  animation: scene-in 0.3s ease-out;
+}
+/* new chat message or forum post */
+@keyframes stage-item-in {
+  from { transform: translateY(5px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+.stage-item-in {
+  animation: stage-item-in 0.18s ease-out;
+}
 .douyin-caption {
   text-shadow:
     2px 0 0 #000, -2px 0 0 #000, 0 2px 0 #000, 0 -2px 0 #000,
@@ -171,5 +194,5 @@
   transition: opacity 0.3s ease-in;
 }
 @media (prefers-reduced-motion: reduce) {
-  .win98-window, .caption-in, .win98-progress, .win98-click-ring, .card-in { animation: none; }
+  .win98-window, .caption-in, .scene-in, .stage-item-in, .win98-progress, .win98-click-ring, .card-in { animation: none; }
 }
