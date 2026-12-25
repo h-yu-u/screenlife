@@ -7,6 +7,7 @@ let muted = false;
 
 export function setMuted(value: boolean) {
   muted = value;
+  applyFan(0.05);
 }
 
 function audio(): AudioContext | null {
@@ -60,6 +61,74 @@ function noise(start: number, dur: number, gainPeak: number, filterFreq: number,
   gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
   src.connect(filter).connect(gain).connect(ac.destination);
   src.start(t0);
+}
+
+export type FanLevel = "off" | "low" | "high";
+const FAN_GAIN: Record<FanLevel, number> = { off: 0, low: 0.05, high: 0.17 };
+let fanLevel: FanLevel = "off";
+let fanPaused = false;
+let fan: { gain: GainNode; tone: BiquadFilterNode; hum: OscillatorNode } | null = null;
+
+/** Looping PC-fan bed: filtered noise for the air, a low hum for the motor. */
+function buildFan(ac: AudioContext) {
+  const len = ac.sampleRate * 4;
+  const buffer = ac.createBuffer(1, len, ac.sampleRate);
+  const data = buffer.getChannelData(0);
+  let prev = 0;
+  for (let i = 0; i < len; i++) {
+    prev = prev * 0.9 + (Math.random() * 2 - 1) * 0.25;
+    data[i] = prev;
+  }
+  // Blend the tail into the head so the loop has no click.
+  const fade = Math.floor(ac.sampleRate * 0.1);
+  for (let i = 0; i < fade; i++) {
+    const k = i / fade;
+    const at = len - fade + i;
+    data[at] = (data[at] ?? 0) * (1 - k) + (data[i] ?? 0) * k;
+  }
+  const air = ac.createBufferSource();
+  air.buffer = buffer;
+  air.loop = true;
+  air.loopStart = 0.1;
+  const tone = ac.createBiquadFilter();
+  tone.type = "lowpass";
+  tone.frequency.value = 700;
+  const hum = ac.createOscillator();
+  hum.type = "triangle";
+  hum.frequency.value = 96;
+  const humGain = ac.createGain();
+  humGain.gain.value = 0.22;
+  const gain = ac.createGain();
+  gain.gain.value = 0;
+  air.connect(tone).connect(gain);
+  hum.connect(humGain).connect(gain);
+  gain.connect(ac.destination);
+  air.start();
+  hum.start();
+  return { gain, tone, hum };
+}
+
+function applyFan(glide: number) {
+  const target = muted || fanPaused ? 0 : FAN_GAIN[fanLevel];
+  if (!fan && target === 0) return;
+  const ac = audio();
+  if (!ac) return;
+  fan ??= buildFan(ac);
+  const high = fanLevel === "high";
+  fan.gain.gain.setTargetAtTime(target, ac.currentTime, glide);
+  fan.tone.frequency.setTargetAtTime(high ? 1500 : 700, ac.currentTime, glide);
+  fan.hum.frequency.setTargetAtTime(high ? 138 : 96, ac.currentTime, glide);
+}
+
+/** Fan bed level; it spins up and down rather than switching. */
+export function setFan(level: FanLevel) {
+  fanLevel = level;
+  applyFan(level === "off" ? 0.12 : 0.45);
+}
+
+export function setFanPaused(value: boolean) {
+  fanPaused = value;
+  applyFan(0.05);
 }
 
 export const sfx = {

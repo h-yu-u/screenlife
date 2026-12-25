@@ -1,11 +1,11 @@
 // 仿 2000 桌面播放器（独立版）：与 Muse 里的「仿 2000 桌面」Space 是同一套界面。
 // 区别只在数据层——这里保存的剧集存在浏览器 localStorage，同步按钮直接拉
 // GitHub 仓库 h-yu-u/screenlife；Space 版则走它自己的服务端存储。
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { api } from "./api";
 import { useMutation, useQuery, useQueryClient } from "./query";
-import { BUILTIN_EPISODES, DSL_HELP, estimateSecs, parseScript, type Step, type WinId } from "./script";
-import { playNamed, setMuted, sfx, unlockAudio } from "./sound";
+import { BUILTIN_EPISODES, DSL_HELP, estimateSecs, parseScript, type AvatarLook, type Step, type WinId } from "./script";
+import { playNamed, setFan, setFanPaused, setMuted, sfx, unlockAudio } from "./sound";
 
 // 输入上限，与保存校验保持一致（标题 60 字、剧本 60000 字）。
 const FIELDS = {
@@ -17,7 +17,7 @@ const FIELDS = {
 
 /* ---------------- stage state ---------------- */
 
-interface Msg { id: number; from: string; text: string; mine: boolean; at: string }
+interface Msg { id: number; from: string; text: string; mine: boolean; at: string; peer?: string }
 interface Post { id: number; title: string; body: string; mine?: boolean }
 interface WorkState { url: string; title: string; seq: number; loaded: boolean; waiting: boolean }
 type Phase = "off" | "booting" | "desktop" | "bsod" | "black";
@@ -40,8 +40,14 @@ interface StageState {
   phase: Phase;
   open: string[];
   claudeMsgs: Msg[];
+  /** Every OICQ message; each belongs to one contact's chat (Msg.peer). */
   oicqMsgs: Msg[];
+  /** Contact whose chat the OICQ window is showing. */
   oicqPeer: string;
+  /** Contacts whose avatar is currently grey. */
+  oicqOffline: string[];
+  /** Looks the script assigned with 头像. */
+  oicqLooks: Record<string, AvatarLook>;
   notepad: string;
   posts: Post[];
   caption: string;
@@ -62,7 +68,9 @@ const idleStage = (): StageState => ({
   open: ["claude"],
   claudeMsgs: [{ id: 0, from: "Claude", text: "你好，我是 Claude。请问，现在是哪一年？", mine: false, at: "21:47" }],
   oicqMsgs: [],
-  oicqPeer: "室友老王",
+  oicqPeer: "",
+  oicqOffline: [],
+  oicqLooks: {},
   notepad: "",
   posts: [],
   caption: "",
@@ -138,6 +146,50 @@ function Icon({ kind, size = 34 }: { kind: string; size?: number }) {
     default:
       return (<svg style={s} viewBox="0 0 32 32" aria-hidden><rect x="6" y="6" width="20" height="20" fill="#c0c0c0" stroke="#000" /></svg>);
   }
+}
+
+const HAIR = ["#1a1a1a", "#5a3414", "#8a4b12", "#3a2a5a", "#7a1f1f"];
+const SHIRT = ["#c03028", "#1a5aa8", "#1f7a3a", "#d08a00", "#6a3a9a", "#008080"];
+
+/** 2000-style pixel portrait. The script may set a look; colours (and any look left unset) derive from the name. */
+function Avatar({ name, look, offline, size = 36 }: { name: string; look?: AvatarLook; offline: boolean; size?: number }) {
+  let h = 2166136261;
+  for (const ch of name) h = Math.imul(h ^ (ch.codePointAt(0) ?? 0), 16777619);
+  h = Math.imul(h ^ (h >>> 15), 2246822507);
+  h = (h ^ (h >>> 13)) >>> 0;
+  const kind: AvatarLook = look ?? (name.includes("陌生") ? "mystery" : h & 1 ? "girl" : "boy");
+  const older = kind === "man" || kind === "woman";
+  const long = kind === "girl" || kind === "woman";
+  const hair = older ? "#5c5c5c" : HAIR[(h >>> 1) % HAIR.length];
+  const shirt = SHIRT[(h >>> 5) % SHIRT.length];
+  let art: ReactNode;
+  if (name === "系统消息") {
+    art = <><path d="M3 6h3l5-3v10l-5-3H3z" fill="#d08a00" /><path d="M13 5v6" stroke="#d08a00" strokeWidth="1" /></>;
+  } else if (!name || kind === "mystery") {
+    art = <><path d="M5 3h6v6H5zM2 12h2v-2h8v2h2v4H2z" fill="#404868" /><path d="M7 4h2v1h1v2H8v1H7V6h2V5H7z" fill="#fff" /></>;
+  } else {
+    art = (
+      <>
+        {kind === "girl" && <path d="M3 4h10v9H3z" fill={hair} />}
+        {kind === "woman" && <path d="M3 3h10v6H3zM6 0h4v2H6z" fill={hair} />}
+        <path d="M2 13h12v3H2zM4 12h8v1H4z" fill={shirt} />
+        <path d="M4 4h8v7H4zM7 11h2v2H7z" fill="#f4c89a" />
+        <path d={long ? "M4 2h8v1h1v5h-1V5H9V4H8v1H5v1H4v2H3V3h1z" : kind === "man" ? "M4 2h8v1h1v4h-1V4H4v3H3V3h1z" : "M4 2h8v1h1v3h-1V5H8V4H7v1H4v1H3V3h1z"} fill={hair} />
+        {kind === "girl" && <path d="M11 2h3v2h-3z" fill="#e83a6a" />}
+        {kind === "man" && <path d="M5 8h6v1H5z" fill="#5c5c5c" />}
+        <path d="M6 6h1v1H6zM9 6h1v1H9z" fill="#000" />
+        <path d="M7 9h2v1H7z" fill="#b04030" />
+      </>
+    );
+  }
+  return (
+    <span
+      className="win98-bevel-in inline-block shrink-0 bg-[#cfe6ff]"
+      style={{ width: size, height: size, filter: offline ? "grayscale(1) brightness(0.92) opacity(0.6)" : "none", transition: "filter 0.45s" }}
+    >
+      <svg width="100%" height="100%" viewBox="0 0 16 16" shapeRendering="crispEdges" aria-hidden>{art}</svg>
+    </span>
+  );
 }
 
 /* ---------------- desktop stage ---------------- */
@@ -221,7 +273,7 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
   const lastActionSeqRef = useRef(stage.cursor.actionSeq);
 
   const winTitle = useCallback((win: string): string => {
-    if (win === "oicq") return `OICQ - ${stage.oicqPeer}`;
+    if (win === "oicq") return stage.oicqPeer ? `OICQ - ${stage.oicqPeer}` : "OICQ";
     if (win === "work" && stage.work) return `${stage.work.title} - Microsoft Internet Explorer`;
     return WIN_TITLES[win] ?? win;
   }, [stage.oicqPeer, stage.work]);
@@ -233,6 +285,14 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
       workFrameRef.current?.focus({ preventScroll: true });
     }
   }, [stage.work?.waiting, stage.work?.loaded, stage.work?.seq]);
+
+  // Switching contact (or reopening OICQ) lands on the latest message at once
+  // instead of scrolling through the whole history.
+  const oicqOpen = stage.open.includes("oicq");
+  useLayoutEffect(() => {
+    const el = scrollRefs.current.oicq;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [stage.oicqPeer, oicqOpen]);
 
   const [follower] = useState(createFollower);
   useEffect(() => follower.stopAll, [follower]);
@@ -451,18 +511,27 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
       );
     }
     if (win === "oicq") {
+      const chat = stage.oicqMsgs.filter((m) => m.peer === stage.oicqPeer);
+      const offline = stage.oicqOffline.includes(stage.oicqPeer);
       return (
         <div className="flex h-full flex-col">
           <div className="flex items-center gap-2 px-2 pt-1 text-[12px] text-black">
-            <Icon kind="oicq" size={18} />
-            <span>与 <b>{stage.oicqPeer}</b> 聊天中</span>
+            <Avatar name={stage.oicqPeer} look={stage.oicqLooks[stage.oicqPeer]} offline={offline} />
+            {stage.oicqPeer && (
+              <span className="leading-tight">
+                <b className={`block text-[14px] ${offline ? "text-[#808080]" : ""}`}>{stage.oicqPeer}</b>
+                {stage.oicqPeer !== "系统消息" && (
+                  <span className={offline ? "text-[#808080]" : "text-[#008000]"}>{offline ? "离线" : "在线"}</span>
+                )}
+              </span>
+            )}
             <span className="ml-auto text-[#808080]">OICQ 2000</span>
           </div>
           <div ref={(el) => { scrollRefs.current.oicq = el; }} className="win98-bevel-in m-1 flex-1 overflow-y-auto bg-[#ffffe1] p-2 text-[13px] leading-relaxed text-black">
-            {stage.oicqMsgs.map((m) => (
+            {chat.map((m) => (
               <MsgRow key={m.id} msg={m} name={m.from} peerColor="text-[#0000ff]" />
             ))}
-            {stage.oicqMsgs.length === 0 && <p className="text-[#808080]">暂无消息。好友上线时会有“嘀嘀”声。</p>}
+            {chat.length === 0 && <p className="text-[#808080]">暂无消息。好友上线时会有“嘀嘀”声。</p>}
           </div>
           <div className="win98-bevel-in mx-1 mb-1 flex min-h-9 items-center px-2 text-[13px] text-black">
             <span className="break-words">{stage.draftTarget === "oicq" ? stage.draft : ""}</span>
@@ -1085,10 +1154,12 @@ export function App() {
         return wait(700, run);
       }
       case "shutdown":
+        setFan("off");
         sfx.shutdown();
         setStage((s) => ({ ...s, phase: "off", open: [], camera: null, card: null }));
         return wait(1200, run);
       case "black":
+        setFan("off");
         setStage((s) => ({ ...s, phase: "black", open: [], camera: null, card: null }));
         return wait(500, run);
       case "bsod":
@@ -1099,6 +1170,7 @@ export function App() {
         return wait(step.secs * 1000, run);
       case "open":
         ensureOpen(step.win);
+        if (step.peer) setStage((s) => ({ ...s, oicqPeer: step.peer ?? s.oicqPeer }));
         sfx.click();
         return wait(550, run);
       case "close":
@@ -1118,7 +1190,7 @@ export function App() {
         playNamed(step.name);
         return wait(step.name === "拨号" ? 2700 : 500, run);
       case "clear":
-        setStage((s) => ({ ...s, claudeMsgs: [], oicqMsgs: [], posts: [], notepad: "", caption: "", camera: null, card: null }));
+        setStage((s) => ({ ...s, claudeMsgs: [], oicqMsgs: [], oicqOffline: [], posts: [], notepad: "", caption: "", camera: null, card: null }));
         return wait(300, run);
       case "claude": {
         ensureOpen("claude");
@@ -1157,7 +1229,7 @@ export function App() {
           draft: "",
           draftTarget: null,
           claudeMsgs: target === "claude" ? [...s.claudeMsgs, { id, from: "林小宇", text: step.text, mine: true, at: clockTimeOf(s.clock) }] : s.claudeMsgs,
-          oicqMsgs: target === "oicq" ? [...s.oicqMsgs, { id, from: "林小宇", text: step.text, mine: true, at: clockTimeOf(s.clock) }] : s.oicqMsgs,
+          oicqMsgs: target === "oicq" ? [...s.oicqMsgs, { id, from: "林小宇", text: step.text, mine: true, at: clockTimeOf(s.clock), peer: s.oicqPeer }] : s.oicqMsgs,
           posts: target === "bbs" ? [...s.posts, { id, title: "林小宇 回复：", body: step.text, mine: true }] : s.posts,
         }));
         return wait(500, run);
@@ -1166,9 +1238,21 @@ export function App() {
         setStage((s) => ({ ...s, oicqPeer: step.peer, phase: "desktop", open: [...s.open.filter((w) => w !== "oicq"), "oicq"] }));
         sfx.didi();
         const id = msgIdRef.current++;
-        setStage((s) => ({ ...s, oicqMsgs: [...s.oicqMsgs, { id, from: step.peer, text: step.text, mine: false, at: clockTimeOf(s.clock) }] }));
+        setStage((s) => ({ ...s, oicqMsgs: [...s.oicqMsgs, { id, from: step.peer, text: step.text, mine: false, at: clockTimeOf(s.clock), peer: step.peer }] }));
         return wait(1100 + step.text.length * 55, run);
       }
+      case "presence":
+        setStage((s) => {
+          const others = s.oicqOffline.filter((p) => p !== step.peer);
+          return { ...s, oicqOffline: step.online ? others : [...others, step.peer] };
+        });
+        return wait(500, run);
+      case "avatar":
+        setStage((s) => ({ ...s, oicqLooks: { ...s.oicqLooks, [step.peer]: step.look } }));
+        return true;
+      case "fan":
+        setFan(step.level);
+        return wait(100, run);
       case "notepad": {
         ensureOpen("notepad");
         // Each 记事本 line is its own note, set off from the one before.
@@ -1301,6 +1385,7 @@ export function App() {
   }, [ensureOpen, retireCaption, setStage, stageStore, wait]);
 
   const startSession = useCallback(() => {
+    setFan("off");
     const { steps } = parseScript(draftScript);
     sessionRef.current = { steps, idx: 0 };
     overrunRef.current = 0;
@@ -1316,6 +1401,7 @@ export function App() {
     const run = ++runRef.current;
     pausedRef.current = false;
     setPaused(false);
+    setFanPaused(false);
     const steps = startSession();
     setPlaying(true);
     const session = sessionRef.current;
@@ -1330,6 +1416,7 @@ export function App() {
       session.idx++;
     }
     if (runRef.current === run) {
+      setFan("off");
       setPlaying(false);
       setFinished(true);
     }
@@ -1348,6 +1435,7 @@ export function App() {
     const run = ++runRef.current;
     pausedRef.current = false;
     setPaused(false);
+    setFanPaused(false);
     const step = session.steps[session.idx];
     if (!step) return;
     setProgress({ idx: session.idx + 1, total: session.steps.length });
@@ -1360,14 +1448,17 @@ export function App() {
 
   function stopPlayback() {
     runRef.current++;
+    setFan("off");
     setPlaying(false);
     setPaused(false);
     pausedRef.current = false;
+    setFanPaused(false);
   }
 
   const togglePause = () => {
     pausedRef.current = !pausedRef.current;
     setPaused(pausedRef.current);
+    setFanPaused(pausedRef.current);
   };
 
   const enterRecording = () => {
