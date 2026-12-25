@@ -2,6 +2,35 @@
   "version": 1,
   "series": "重生之我带 Claude 回 2000",
   "genre": "screenlife（桌面短剧）",
+  "world": {
+    "hero": "林小宇",
+    "clock": "2000-09-03 21:47",
+    "apps": {
+      "claude": {
+        "greeting": "你好，我是 Claude。请问，现在是哪一年？",
+        "status": "奔腾III · 64MB 内存 · 离线运行"
+      },
+      "bbs": {
+        "label": "校园 BBS",
+        "title": "校园 BBS - Microsoft Internet Explorer",
+        "url": "http://bbs.university.edu.cn",
+        "heading": "★ 校园 BBS ★"
+      },
+      "browser": {
+        "title": "网易 - Microsoft Internet Explorer",
+        "url": "http://www.163.com",
+        "heading": "网 易 · 163.com",
+        "tagline": "中文上网第一站",
+        "links": [
+          "新闻中心：互联网泡沫破裂，纳斯达克大跌",
+          "免费邮箱：注册 163 邮箱送 25MB 空间",
+          "个人主页：免费申请，建你自己的网站",
+          "聊天室：今晚 8 点，校友专场"
+        ]
+      }
+    },
+    "recycleNote": "（有些东西删了，就再也找不回来了。）"
+  },
   "episodes": [
     {
       "slug": "ep1",
