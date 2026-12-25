@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "series": "重生之我带 Claude 回 2000",
+  "genre": "screenlife（桌面短剧）",
+  "episodes": [
+    {
+      "slug": "ep1",
+      "title": "第1集 · 开机",
+      "file": "scripts/ep01.txt"
+    },
+    {
+      "slug": "ep2",
+      "title": "第2集 · 蓝屏",
+      "file": "scripts/ep02.txt"
+    },
+    {
+      "slug": "ep3",
+      "title": "第3集 · 期中测验",
+      "file": "scripts/ep03.txt"
+    },
+    {
+      "slug": "ep4",
+      "title": "第4集 · 第一桶金",
+      "file": "scripts/ep04.txt"
+    },
+    {
+      "slug": "ep5",
+      "title": "第5集 · 老爸",
+      "file": "scripts/ep05.txt"
+    },
+    {
+      "slug": "ep6",
+      "title": "第6集 · 互联网有没有未来",
+      "file": "scripts/ep06.txt"
+    },
+    {
+      "slug": "ep7",
+      "title": "第7集 · CIH病毒",
+      "file": "scripts/ep07.txt"
+    },
+    {
+      "slug": "ep8",
+      "title": "第8集 · 陌生人（季末）",
+      "file": "scripts/ep08.txt"
+    }
+  ]
+}
