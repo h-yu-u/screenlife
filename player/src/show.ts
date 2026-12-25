@@ -74,7 +74,13 @@ export const DEFAULT_WORLD: World = {
   recycleNote: "",
 };
 
-const isObject = (v: unknown): v is Record<string, unknown> =>
+/** 剧本指令自己要用的词，软件不能叫这些名字。 */
+const RESERVED = new Set([
+  "我", "发送", "旁白", "字幕", "帖子", "头像", "上线", "下线", "风扇", "音效", "时间", "等待", "镜头", "全景", "打开", "关闭",
+  "作品", "网页", "鼠标", "开始", "开始菜单", "发送按钮", "关闭按钮", "我的电脑", "回收站", "开机", "关机", "黑屏", "蓝屏", "重启", "清屏", "结束",
+]);
+
+export const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
 /**
@@ -137,6 +143,7 @@ export function readShow(id: string, manifest: unknown): { show: Show; warnings:
   for (const [app, { name }] of Object.entries(world.apps)) {
     const key = name.trim().toLowerCase();
     if (!key || /[\s:：]/.test(name.trim())) throw new Error(`world.apps.${app}.name 不能为空，也不能有空格或冒号。`);
+    if (RESERVED.has(key)) throw new Error(`world.apps.${app}.name 不能叫「${name}」，这是剧本指令用的词。`);
     const other = names.get(key);
     if (other) throw new Error(`world.apps 里 ${other} 和 ${app} 都叫「${name}」，剧本会分不清。`);
     names.set(key, app);

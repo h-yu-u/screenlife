@@ -1,0 +1,5 @@
+{
+  "shows": [
+    { "id": "claude2000", "manifest": "episodes.json" }
+  ]
+}
