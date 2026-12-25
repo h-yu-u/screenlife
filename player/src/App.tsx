@@ -1,7 +1,7 @@
 // 仿 2000 桌面播放器（独立版）：与 Muse 里的「仿 2000 桌面」Space 是同一套界面。
 // 区别只在数据层——这里保存的剧集存在浏览器 localStorage，同步按钮直接拉
 // GitHub 仓库 h-yu-u/screenlife；Space 版则走它自己的服务端存储。
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { api } from "./api";
 import { useMutation, useQuery, useQueryClient } from "./query";
 import { BUILTIN_EPISODES, DSL_HELP, estimateSecs, parseScript, type Step, type WinId } from "./script";
@@ -17,8 +17,8 @@ const FIELDS = {
 
 /* ---------------- stage state ---------------- */
 
-interface Msg { id: number; from: string; text: string; mine: boolean }
-interface Post { id: number; title: string; body: string }
+interface Msg { id: number; from: string; text: string; mine: boolean; at: string }
+interface Post { id: number; title: string; body: string; mine?: boolean }
 interface WorkState { url: string; title: string; seq: number; loaded: boolean; waiting: boolean }
 type Phase = "off" | "booting" | "desktop" | "bsod" | "black";
 /** Camera push-in on one window; scale null = auto-fit. */
@@ -46,8 +46,9 @@ interface StageState {
   posts: Post[];
   caption: string;
   captionSeq: number;
+  captionLeaving: boolean;
   draft: string;
-  draftTarget: "claude" | "oicq" | null;
+  draftTarget: "claude" | "oicq" | "bbs" | null;
   thinking: boolean;
   clock: string;
   work: WorkState | null;
@@ -59,13 +60,14 @@ interface StageState {
 const idleStage = (): StageState => ({
   phase: "desktop",
   open: ["claude"],
-  claudeMsgs: [{ id: 0, from: "Claude", text: "你好，我是 Claude。请问，现在是哪一年？", mine: false }],
+  claudeMsgs: [{ id: 0, from: "Claude", text: "你好，我是 Claude。请问，现在是哪一年？", mine: false, at: "21:47" }],
   oicqMsgs: [],
   oicqPeer: "室友老王",
   notepad: "",
   posts: [],
   caption: "",
   captionSeq: 0,
+  captionLeaving: false,
   draft: "",
   draftTarget: null,
   thinking: false,
@@ -77,6 +79,31 @@ const idleStage = (): StageState => ({
 });
 
 const blankStage = (): StageState => ({ ...idleStage(), open: [], claudeMsgs: [] });
+
+const clockTimeOf = (clock: string): string => clock.split(" ").pop() ?? clock;
+
+/**
+ * Stage state lives outside React state so that a typed character re-renders
+ * only the stage, not the whole page with the script editor.
+ */
+function createStageStore() {
+  let state = idleStage();
+  const listeners = new Set<() => void>();
+  return {
+    get: () => state,
+    set(next: StageState | ((s: StageState) => StageState)) {
+      const value = typeof next === "function" ? next(state) : next;
+      if (value === state) return;
+      state = value;
+      listeners.forEach((fn) => fn());
+    },
+    subscribe(fn: () => void) {
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    },
+  };
+}
+type StageStore = ReturnType<typeof createStageStore>;
 
 const WIN_TITLES: Record<string, string> = {
   claude: "Claude.exe",
@@ -114,6 +141,47 @@ function Icon({ kind, size = 34 }: { kind: string; size?: number }) {
 }
 
 /* ---------------- desktop stage ---------------- */
+
+const MsgRow = memo(function MsgRow({ msg, name, peerColor }: { msg: Msg; name: string; peerColor: string }) {
+  return (
+    <div className="stage-item-in mb-2">
+      <span className={`font-bold ${msg.mine ? "text-[#008000]" : peerColor}`}>{name}</span>
+      <span className="text-[#808080]"> {msg.at}</span>
+      <div className="whitespace-pre-wrap break-words">{msg.text}</div>
+    </div>
+  );
+});
+
+/** Eases a scroll box to its bottom, following content that keeps growing. */
+function createFollower() {
+  const running = new Map<HTMLElement, number>();
+  const stop = (el: HTMLElement) => {
+    const raf = running.get(el);
+    if (raf !== undefined) cancelAnimationFrame(raf);
+    running.delete(el);
+  };
+  const follow = (el: HTMLElement) => {
+    if (running.has(el)) return;
+    // Tracked separately: scrollTop may round, which would stall the easing.
+    let pos = el.scrollTop;
+    let last = performance.now();
+    const tick = (now: number) => {
+      const goal = el.scrollHeight - el.clientHeight;
+      const gap = goal - pos;
+      if (!el.isConnected || Math.abs(gap) < 0.5) {
+        el.scrollTop = goal;
+        running.delete(el);
+        return;
+      }
+      pos += gap * (1 - Math.exp(-Math.max(0, now - last) / 90));
+      last = now;
+      el.scrollTop = pos;
+      running.set(el, requestAnimationFrame(tick));
+    };
+    running.set(el, requestAnimationFrame(tick));
+  };
+  return { follow, stopAll: () => [...running.keys()].forEach(stop) };
+}
 
 type Aspect = "9:16" | "4:3" | "16:9";
 
@@ -166,12 +234,24 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
     }
   }, [stage.work?.waiting, stage.work?.loaded, stage.work?.seq]);
 
+  const [follower] = useState(createFollower);
+  useEffect(() => follower.stopAll, [follower]);
   useEffect(() => {
-    for (const key of ["claude", "oicq", "bbs"]) {
+    for (const key of ["claude", "oicq", "bbs", "notepad"]) {
       const el = scrollRefs.current[key];
-      if (el) el.scrollTop = el.scrollHeight;
+      if (el) follower.follow(el);
     }
-  }, [stage.claudeMsgs, stage.oicqMsgs, stage.posts, stage.draft, stage.thinking, stage.open]);
+  }, [follower, stage.claudeMsgs, stage.oicqMsgs, stage.posts, stage.notepad, stage.draft, stage.thinking, stage.open, stage.camera]);
+
+  // Windows keep the order they were opened in, and stacking is z-index only.
+  // Reordering the DOM on focus would replay the open animation, reset scroll
+  // positions, reload the embedded page and shuffle the taskbar buttons.
+  const orderRef = useRef<string[]>([]);
+  orderRef.current = [
+    ...orderRef.current.filter((w) => stage.open.includes(w)),
+    ...stage.open.filter((w) => !orderRef.current.includes(w)),
+  ];
+  const winOrder = orderRef.current;
 
   const bringFront = useCallback((win: string) => {
     onStage((s) => (s.open[s.open.length - 1] === win ? s : { ...s, open: [...s.open.filter((w) => w !== win), win] }));
@@ -286,29 +366,46 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cursor.actionSeq]);
 
+  // Outside the scene, so narration also shows over black / blue / boot screens.
+  const withCaption = (scene: ReactNode): ReactNode => (
+    <div className="win98 relative h-full w-full overflow-hidden bg-black">
+      {scene}
+      {showCaption && stage.caption && (
+        <div
+          key={stage.captionSeq}
+          className={`${stage.captionLeaving ? "caption-leaving" : "caption-in"} pointer-events-none absolute inset-x-0 bottom-12 z-40 flex justify-center px-4`}
+        >
+          <p className="douyin-caption max-w-full text-center text-[22px] font-black leading-snug text-white sm:text-[26px]">
+            {stage.caption}
+          </p>
+        </div>
+      )}
+    </div>
+  );
+
   if (stage.phase === "off") {
-    return (
-      <div className="win98 flex h-full w-full items-center justify-center bg-black">
+    return withCaption(
+      <div key="off" className="scene-in win98 flex h-full w-full items-center justify-center bg-black">
         <p className="px-6 text-center text-lg font-bold text-[#ff8000] sm:text-2xl">现在可以安全地关闭计算机了。</p>
-      </div>
+      </div>,
     );
   }
-  if (stage.phase === "black") return <div className="h-full w-full bg-black" />;
+  if (stage.phase === "black") return withCaption(<div key="black" className="h-full w-full bg-black" />);
   if (stage.phase === "booting") {
-    return (
-      <div className="win98 flex h-full w-full flex-col bg-black p-5 text-[13px] leading-relaxed text-[#c0c0c0]">
+    return withCaption(
+      <div key="booting" className="win98 flex h-full w-full flex-col bg-black p-5 text-[13px] leading-relaxed text-[#c0c0c0]">
         <p>Award Modular BIOS v4.51PG, An Energy Star Ally</p>
         <p>Pentium III 600MHz&nbsp;&nbsp;Memory Test : 65536K OK</p>
         <p className="mt-4">Detecting IDE Primary Master ... ST320410A</p>
         <p>Detecting IDE Primary Slave ... None</p>
         <p className="mt-6 text-white">Starting Windows 98...</p>
         <p className="win98-caret mt-1 text-white">▌</p>
-      </div>
+      </div>,
     );
   }
   if (stage.phase === "bsod") {
-    return (
-      <div className="win98 flex h-full w-full items-center justify-center bg-[#0000aa] p-6 text-[13px] leading-relaxed text-white sm:text-sm">
+    return withCaption(
+      <div key="bsod" className="win98 flex h-full w-full items-center justify-center bg-[#0000aa] p-6 text-[13px] leading-relaxed text-white sm:text-sm">
         <div className="max-w-md">
           <p className="mb-4 text-center"><span className="bg-[#c0c0c0] px-2 font-bold text-[#0000aa]">Windows</span></p>
           <p>出现致命错误 0E 在 0028:C0011E36 中，当前应用程序将被终止。</p>
@@ -316,12 +413,12 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
           <p>* 再按 CTRL+ALT+DEL 重新启动计算机。您将丢失所有未保存的数据。</p>
           <p className="mt-5 text-center">按任意键继续 <span className="win98-caret">▌</span></p>
         </div>
-      </div>
+      </div>,
     );
   }
 
   const front = stage.open[stage.open.length - 1];
-  const clockTime = stage.clock.includes(" ") ? stage.clock.split(" ").pop() : stage.clock;
+  const clockTime = clockTimeOf(stage.clock);
   const icons: { id: string; label: string }[] = [
     { id: "computer", label: "我的电脑" },
     { id: "recycle", label: "回收站" },
@@ -338,13 +435,7 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
         <div className="flex h-full flex-col">
           <div ref={(el) => { scrollRefs.current.claude = el; }} className="win98-bevel-in m-1 flex-1 overflow-y-auto p-2 text-[13px] leading-relaxed text-black">
             {stage.claudeMsgs.map((m) => (
-              <div key={m.id} className="mb-2">
-                <span className={m.mine ? "font-bold text-[#008000]" : "font-bold text-[#000080]"}>
-                  {m.mine ? "林小宇" : "Claude"}
-                </span>
-                <span className="text-[#808080]"> {clockTime}</span>
-                <div className="whitespace-pre-wrap break-words">{m.text}</div>
-              </div>
+              <MsgRow key={m.id} msg={m} name={m.mine ? "林小宇" : "Claude"} peerColor="text-[#000080]" />
             ))}
             {stage.thinking && <div className="text-[#808080]">Claude 正在思考<span className="win98-caret">…</span></div>}
           </div>
@@ -369,11 +460,7 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
           </div>
           <div ref={(el) => { scrollRefs.current.oicq = el; }} className="win98-bevel-in m-1 flex-1 overflow-y-auto bg-[#ffffe1] p-2 text-[13px] leading-relaxed text-black">
             {stage.oicqMsgs.map((m) => (
-              <div key={m.id} className="mb-2">
-                <span className={m.mine ? "font-bold text-[#008000]" : "font-bold text-[#0000ff]"}>{m.from}</span>
-                <span className="text-[#808080]"> {clockTime}</span>
-                <div className="whitespace-pre-wrap break-words">{m.text}</div>
-              </div>
+              <MsgRow key={m.id} msg={m} name={m.from} peerColor="text-[#0000ff]" />
             ))}
             {stage.oicqMsgs.length === 0 && <p className="text-[#808080]">暂无消息。好友上线时会有“嘀嘀”声。</p>}
           </div>
@@ -391,7 +478,7 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
       return (
         <div className="flex h-full flex-col">
           <div className="px-2 py-0.5 text-[12px] text-black">文件(F)&nbsp;&nbsp;编辑(E)&nbsp;&nbsp;搜索(S)&nbsp;&nbsp;帮助(H)</div>
-          <div className="win98-bevel-in m-1 flex-1 overflow-y-auto whitespace-pre-wrap break-words p-2 font-mono text-[13px] leading-relaxed text-black">
+          <div ref={(el) => { scrollRefs.current.notepad = el; }} className="win98-bevel-in m-1 min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words p-2 font-mono text-[13px] leading-relaxed text-black">
             {stage.notepad}<span className="win98-caret">▌</span>
           </div>
         </div>
@@ -406,14 +493,14 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
             <span>地址(D)：</span>
             <span className="win98-bevel-in flex-1 truncate px-2 py-0.5">{isBbs ? "http://bbs.university.edu.cn" : "http://www.163.com"}</span>
           </div>
-          <div ref={(el) => { scrollRefs.current.bbs = el; }} className="win98-bevel-in m-1 flex-1 overflow-y-auto bg-white p-3 text-[13px] leading-relaxed text-black">
+          <div ref={isBbs ? (el) => { scrollRefs.current.bbs = el; } : undefined} className="win98-bevel-in m-1 flex-1 overflow-y-auto bg-white p-3 text-[13px] leading-relaxed text-black">
             {isBbs ? (
               <>
                 <p className="mb-2 border-b-2 border-[#c00] pb-1 text-center text-base font-bold text-[#c00]">★ 校园 BBS ★</p>
                 {stage.posts.length === 0 && <p className="text-[#808080]">版面冷清，还没有新帖子。</p>}
                 {stage.posts.map((p) => (
-                  <div key={p.id} className="mb-3 border-b border-dashed border-[#c0c0c0] pb-2">
-                    <p className="font-bold text-[#000080]">{p.title}</p>
+                  <div key={p.id} className="stage-item-in mb-3 border-b border-dashed border-[#c0c0c0] pb-2">
+                    <p className={`font-bold ${p.mine ? "text-[#008000]" : "text-[#000080]"}`}>{p.title}</p>
                     {p.body && <p className="mt-0.5 whitespace-pre-wrap break-words">{p.body}</p>}
                   </div>
                 ))}
@@ -431,6 +518,16 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
               </>
             )}
           </div>
+          {isBbs && (
+            <div className="mx-1 mb-1 flex items-center gap-1 text-[12px] text-black">
+              <span className="shrink-0 pl-1">回复：</span>
+              <div className="win98-bevel-in flex min-h-8 min-w-0 flex-1 items-center px-2 text-[13px]">
+                <span className="min-w-0 break-words">{stage.draftTarget === "bbs" ? stage.draft : ""}</span>
+                {stage.draftTarget === "bbs" && <span className="win98-caret">▌</span>}
+              </div>
+              <span className="win98-btn shrink-0 px-3 py-0.5" data-cursor="send-bbs">发表</span>
+            </div>
+          )}
           <div className="px-2 pb-1 text-[11px] text-black">完成 · 本地 Intranet 区域</div>
         </div>
       );
@@ -520,10 +617,11 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
     );
   };
 
-  return (
+  return withCaption(
     <div
+      key="desktop"
       ref={stageRef}
-      className={`win98 relative h-full w-full select-none overflow-hidden bg-[#008080] ${cursor.visible && !stage.work?.waiting ? "cursor-none [&_*]:cursor-none!" : ""}`}
+      className={`scene-in win98 relative h-full w-full select-none overflow-hidden bg-[#008080] ${cursor.visible && !stage.work?.waiting ? "cursor-none [&_*]:cursor-none!" : ""}`}
       onPointerDown={() => { setStartOpen(false); setSelectedIcon(null); }}
     >
       {/* camera wrapper: everything in here zooms; caption stays outside */}
@@ -556,8 +654,9 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
       </div>
 
       {/* windows */}
-      {stage.open.map((win, idx) => {
+      {winOrder.map((win) => {
         if (minimized[win]) return null;
+        const idx = stage.open.indexOf(win);
         const base = defaultPos(win, aspect);
         const pos = posOverride[win] ?? base;
         const isMax = maximized === win;
@@ -636,7 +735,7 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
           开始
         </button>
         <div className="flex min-w-0 flex-1 gap-1 overflow-hidden">
-          {stage.open.map((win) => (
+          {winOrder.map((win) => (
             <button
               key={win}
               type="button"
@@ -691,16 +790,31 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
         </div>
       )}
       </div>{/* /camera wrapper */}
+    </div>,
+  );
+}
 
-      {/* caption: outside the camera wrapper, never zooms */}
-      {showCaption && stage.caption && (
-        <div key={stage.captionSeq} className="caption-in pointer-events-none absolute inset-x-0 bottom-12 z-40 flex justify-center px-4">
-          <p className="douyin-caption max-w-full text-center text-[22px] font-black leading-snug text-white sm:text-[26px]">
-            {stage.caption}
+/** Subscribes to the stage store: the desktop plus the black title card. */
+function Stage({ store, ...rest }: Omit<DesktopProps, "stage" | "onStage"> & { store: StageStore }) {
+  const stage = useSyncExternalStore(store.subscribe, store.get);
+  const card = stage.card;
+  return (
+    <>
+      <Desktop {...rest} stage={stage} onStage={store.set} />
+      {card && (
+        <div
+          key={card.seq}
+          className={`absolute inset-0 z-[55] flex flex-col items-center justify-center bg-black px-6 text-center ${card.leaving ? "card-leaving" : "card-in"}`}
+          role="status"
+          aria-label={card.sub ? `${card.title}，${card.sub}` : card.title}
+        >
+          <p className={`break-words font-black tracking-wide text-white ${card.title.length > 8 ? "text-3xl sm:text-4xl" : "text-5xl sm:text-6xl"}`}>
+            {card.title}
           </p>
+          {card.sub && <p className="mt-3 break-words text-base text-white/65 sm:text-lg">{card.sub}</p>}
         </div>
       )}
-    </div>
+    </>
   );
 }
 
@@ -879,7 +993,8 @@ export function App() {
   };
 
   /* ----- player ----- */
-  const [stage, setStage] = useState<StageState>(idleStage);
+  const [stageStore] = useState(createStageStore);
+  const setStage = stageStore.set;
   const [stageKey, setStageKey] = useState(0);
   const [aspect, setAspect] = useState<Aspect>("9:16");
   const [playing, setPlaying] = useState(false);
@@ -901,12 +1016,9 @@ export function App() {
   // is staying / waiting on interaction can hand control back to the script.
   const workClosedRef = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  // Latest stage for step execution (front window, open windows) without
-  // re-creating execStep on every render.
-  const stageRef = useRef(stage);
-  stageRef.current = stage;
-
-  const patchStage = useCallback((fn: (s: StageState) => StageState) => setStage(fn), []);
+  // How far the last wait overran, repaid by the next one, so timer
+  // granularity doesn't stretch every typed character.
+  const overrunRef = useRef(0);
 
   const resetStage = useCallback(() => {
     setStage(idleStage());
@@ -916,18 +1028,39 @@ export function App() {
     sessionRef.current = null;
   }, []);
 
-  const wait = useCallback(async (ms: number, run: number): Promise<boolean> => {
+  /** Script-time sleep: honours pause and speed; false once the run is stale. */
+  const sleep = useCallback(async (ms: number, run: number): Promise<number | false> => {
     let remaining = ms;
     let last = performance.now();
     while (remaining > 0) {
       if (runRef.current !== run) return false;
-      await new Promise((r) => setTimeout(r, 30));
+      const tick = pausedRef.current ? 30 : Math.min(30, remaining / speedRef.current);
+      await new Promise((r) => setTimeout(r, tick));
       const now = performance.now();
       if (!pausedRef.current) remaining -= (now - last) * speedRef.current;
       last = now;
     }
-    return runRef.current === run;
+    return runRef.current === run ? -remaining : false;
   }, []);
+
+  const wait = useCallback(async (ms: number, run: number): Promise<boolean> => {
+    const over = await sleep(ms - overrunRef.current, run);
+    if (over === false) return false;
+    // Capped so a throttled background tab doesn't come back with a burst.
+    overrunRef.current = Math.min(60, over);
+    return true;
+  }, [sleep]);
+
+  /** Fade the current narration shortly after the next beat has started. */
+  const retireCaption = useCallback(async (run: number) => {
+    const { caption, captionSeq, captionLeaving } = stageStore.get();
+    if (!caption || captionLeaving) return;
+    const current = (s: StageState) => s.captionSeq === captionSeq;
+    if (await sleep(900, run) === false) return;
+    setStage((s) => (current(s) ? { ...s, captionLeaving: true } : s));
+    if (await sleep(300, run) === false) return;
+    setStage((s) => (current(s) ? { ...s, caption: "", captionLeaving: false } : s));
+  }, [setStage, sleep, stageStore]);
 
   const ensureOpen = useCallback((win: WinId) => {
     setStage((s) => ({ ...s, phase: s.phase === "desktop" ? s.phase : "desktop", open: [...s.open.filter((w) => w !== win), win] }));
@@ -935,6 +1068,7 @@ export function App() {
 
   const execStep = useCallback(async (step: Step, run: number): Promise<boolean> => {
     const alive = () => runRef.current === run;
+    if (["claude", "me", "send", "oicq", "notepad", "bbs", "web"].includes(step.kind)) void retireCaption(run);
     switch (step.kind) {
       case "boot": {
         setStage((s) => ({ ...s, phase: "booting", open: [], camera: null, card: null }));
@@ -975,7 +1109,7 @@ export function App() {
         }));
         return wait(350, run);
       case "caption":
-        setStage((s) => ({ ...s, caption: step.text, captionSeq: s.captionSeq + 1 }));
+        setStage((s) => ({ ...s, caption: step.text, captionSeq: s.captionSeq + 1, captionLeaving: false }));
         return wait(Math.min(2800, Math.max(900, step.text.length * 85)), run);
       case "clock":
         setStage((s) => ({ ...s, clock: step.label }));
@@ -991,10 +1125,12 @@ export function App() {
         setStage((s) => ({ ...s, thinking: true }));
         if (!(await wait(700, run))) return false;
         const id = msgIdRef.current++;
-        setStage((s) => ({ ...s, thinking: false, claudeMsgs: [...s.claudeMsgs, { id, from: "Claude", text: "", mine: false }] }));
-        for (let i = 1; i <= step.text.length; i++) {
+        setStage((s) => ({ ...s, thinking: false, claudeMsgs: [...s.claudeMsgs, { id, from: "Claude", text: "", mine: false, at: clockTimeOf(s.clock) }] }));
+        // Array.from keeps emoji whole while typing.
+        const chars = Array.from(step.text);
+        for (let i = 1; i <= chars.length; i++) {
           if (!alive()) return false;
-          const partial = step.text.slice(0, i);
+          const partial = chars.slice(0, i).join("");
           setStage((s) => ({ ...s, claudeMsgs: s.claudeMsgs.map((m) => (m.id === id ? { ...m, text: partial } : m)) }));
           if (!(await wait(75, run))) return false;
         }
@@ -1002,12 +1138,14 @@ export function App() {
       }
       case "me":
       case "send": {
-        const target = step.kind === "me" ? "claude" : "oicq";
+        // 发送 goes to whichever is in front: the forum's reply box, else OICQ.
+        const target = step.kind === "me" ? "claude" : stageStore.get().open.at(-1) === "bbs" ? "bbs" : "oicq";
         ensureOpen(target);
         setStage((s) => ({ ...s, draft: "", draftTarget: target }));
-        for (let i = 1; i <= step.text.length; i++) {
+        const chars = Array.from(step.text);
+        for (let i = 1; i <= chars.length; i++) {
           if (!alive()) return false;
-          setStage((s) => ({ ...s, draft: step.text.slice(0, i) }));
+          setStage((s) => ({ ...s, draft: chars.slice(0, i).join("") }));
           if (i % 2 === 0) sfx.key();
           if (!(await wait(95, run))) return false;
         }
@@ -1018,8 +1156,9 @@ export function App() {
           ...s,
           draft: "",
           draftTarget: null,
-          claudeMsgs: target === "claude" ? [...s.claudeMsgs, { id, from: "林小宇", text: step.text, mine: true }] : s.claudeMsgs,
-          oicqMsgs: target === "oicq" ? [...s.oicqMsgs, { id, from: "林小宇", text: step.text, mine: true }] : s.oicqMsgs,
+          claudeMsgs: target === "claude" ? [...s.claudeMsgs, { id, from: "林小宇", text: step.text, mine: true, at: clockTimeOf(s.clock) }] : s.claudeMsgs,
+          oicqMsgs: target === "oicq" ? [...s.oicqMsgs, { id, from: "林小宇", text: step.text, mine: true, at: clockTimeOf(s.clock) }] : s.oicqMsgs,
+          posts: target === "bbs" ? [...s.posts, { id, title: "林小宇 回复：", body: step.text, mine: true }] : s.posts,
         }));
         return wait(500, run);
       }
@@ -1027,14 +1166,17 @@ export function App() {
         setStage((s) => ({ ...s, oicqPeer: step.peer, phase: "desktop", open: [...s.open.filter((w) => w !== "oicq"), "oicq"] }));
         sfx.didi();
         const id = msgIdRef.current++;
-        setStage((s) => ({ ...s, oicqMsgs: [...s.oicqMsgs, { id, from: step.peer, text: step.text, mine: false }] }));
+        setStage((s) => ({ ...s, oicqMsgs: [...s.oicqMsgs, { id, from: step.peer, text: step.text, mine: false, at: clockTimeOf(s.clock) }] }));
         return wait(1100 + step.text.length * 55, run);
       }
       case "notepad": {
         ensureOpen("notepad");
-        for (let i = 1; i <= step.text.length; i++) {
+        // Each 记事本 line is its own note, set off from the one before.
+        setStage((s) => (s.notepad ? { ...s, notepad: `${s.notepad.trimEnd()}\n\n` } : s));
+        const chars = Array.from(step.text);
+        for (let i = 1; i <= chars.length; i++) {
           if (!alive()) return false;
-          const ch = step.text[i - 1] ?? "";
+          const ch = chars[i - 1] ?? "";
           setStage((s) => ({ ...s, notepad: s.notepad + ch }));
           if (i % 3 === 0) sfx.key();
           if (!(await wait(65, run))) return false;
@@ -1108,7 +1250,7 @@ export function App() {
         return wait(1000, run);
       }
       case "card": {
-        const seq = (stageRef.current.card?.seq ?? 0) + 1;
+        const seq = (stageStore.get().card?.seq ?? 0) + 1;
         setStage((s) => ({ ...s, card: { title: step.title, sub: step.sub, seq, leaving: false } }));
         if (!(await wait(step.staySecs * 1000, run))) return false;
         setStage((s) => (s.card?.seq === seq ? { ...s, card: { ...s.card, leaving: true } } : s));
@@ -1120,11 +1262,11 @@ export function App() {
         setStage((s) => ({ ...s, cursor: { ...s.cursor, visible: false, pressed: false } }));
         return wait(200, run);
       case "mouse": {
-        const cur = stageRef.current;
+        const cur = stageStore.get();
         const front = cur.open[cur.open.length - 1] ?? "claude";
         let target: CursorTarget;
         if (step.target === "start") target = { type: "start", win: "start" };
-        else if (step.target === "send") target = { type: "send", win: front === "oicq" ? "oicq" : "claude" };
+        else if (step.target === "send") target = { type: "send", win: front === "oicq" || front === "bbs" ? front : "claude" };
         else if (step.target === "close") target = { type: "close", win: front };
         else if (step.target === "computer" || step.target === "recycle") target = { type: "icon", win: step.target };
         else target = { type: cur.open.includes(step.target) ? "win" : "icon", win: step.target };
@@ -1156,17 +1298,18 @@ export function App() {
       case "end":
         return wait(400, run);
     }
-  }, [ensureOpen, wait]);
+  }, [ensureOpen, retireCaption, setStage, stageStore, wait]);
 
   const startSession = useCallback(() => {
     const { steps } = parseScript(draftScript);
     sessionRef.current = { steps, idx: 0 };
+    overrunRef.current = 0;
     setStage(blankStage());
     setStageKey((k) => k + 1);
     setFinished(false);
     setProgress({ idx: 0, total: steps.length });
     return steps;
-  }, [draftScript]);
+  }, [draftScript, setStage]);
 
   const play = useCallback(async () => {
     unlockAudio();
@@ -1289,28 +1432,14 @@ export function App() {
         maxHeight: recording ? "100dvh" : undefined,
       }}
     >
-      <Desktop
+      <Stage
         key={stageKey}
-        stage={stage}
+        store={stageStore}
         aspect={aspect}
         showCaption={showCaption}
         speed={speed}
-        onStage={patchStage}
         onCloseWindow={(win) => { if (win === "work") workClosedRef.current++; }}
       />
-      {stage.card && (
-        <div
-          key={stage.card.seq}
-          className={`absolute inset-0 z-[55] flex flex-col items-center justify-center bg-black px-6 text-center ${stage.card.leaving ? "card-leaving" : "card-in"}`}
-          role="status"
-          aria-label={stage.card.sub ? `${stage.card.title}，${stage.card.sub}` : stage.card.title}
-        >
-          <p className={`break-words font-black tracking-wide text-white ${stage.card.title.length > 8 ? "text-3xl sm:text-4xl" : "text-5xl sm:text-6xl"}`}>
-            {stage.card.title}
-          </p>
-          {stage.card.sub && <p className="mt-3 break-words text-base text-white/65 sm:text-lg">{stage.card.sub}</p>}
-        </div>
-      )}
       {countdown !== null && countdown > 0 && (
         <div className="absolute inset-0 z-[60] flex items-center justify-center bg-black/55">
           <span className="text-8xl font-black text-white">{countdown}</span>
