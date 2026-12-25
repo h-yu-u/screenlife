@@ -26,13 +26,14 @@
 ```text
 episodes.json          剧集清单（slug、标题、剧本文件路径），播放器同步时先读它
 scripts/ep01.txt …     每集一个剧本文件，一行一条中文指令
+player/                播放器界面（仿 2000 桌面），本机 npm run dev 直接跑
 docs/script-dsl.md     剧本语法说明
 docs/创作与发布规范.md  钩子套路、时长、录制与发布约定
 ```
 
 ## 怎么维护
 
-这个仓库是剧本的**唯一事实来源**，播放器是 Muse 里的「仿 2000 桌面」Space（仿 Windows 98 桌面，9:16 竖屏录制）。
+这个仓库是剧本和播放器界面的**唯一事实来源**。播放器在 `player/`（仿 Windows 98 桌面，9:16 竖屏录制），本机 `cd player && npm install && npm run dev` 打开 http://127.0.0.1:2000 就能跑；Muse 里的「仿 2000 桌面」Space 是同一套界面，改界面以 `player/` 为准再同步回 Space。
 
 - **改剧本**：直接改 `scripts/` 下对应的 `.txt`，提交后在播放器里点「从 GitHub 同步剧本」，8 集会按 `episodes.json` 拉取最新版。
 - **在播放器里改的**：改完点「导出当前集文件」，把下载的 `.txt` 覆盖回 `scripts/` 再提交；也可以把仓库里的 `.txt` 下载下来，用播放器的「导入剧本文件」载入预览。

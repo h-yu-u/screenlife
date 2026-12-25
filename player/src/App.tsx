@@ -1,0 +1,1631 @@
+// 仿 2000 桌面播放器（独立版）：与 Muse 里的「仿 2000 桌面」Space 是同一套界面。
+// 区别只在数据层——这里保存的剧集存在浏览器 localStorage，同步按钮直接拉
+// GitHub 仓库 h-yu-u/screenlife；Space 版则走它自己的服务端存储。
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { api } from "./api";
+import { useMutation, useQuery, useQueryClient } from "./query";
+import { BUILTIN_EPISODES, DSL_HELP, estimateSecs, parseScript, type Step, type WinId } from "./script";
+import { playNamed, setMuted, sfx, unlockAudio } from "./sound";
+
+// 输入上限，与保存校验保持一致（标题 60 字、剧本 60000 字）。
+const FIELDS = {
+  saveEpisode: {
+    title: { maxLength: 60, required: true },
+    script: { maxLength: 60000 },
+  },
+};
+
+/* ---------------- stage state ---------------- */
+
+interface Msg { id: number; from: string; text: string; mine: boolean }
+interface Post { id: number; title: string; body: string }
+interface WorkState { url: string; title: string; seq: number; loaded: boolean; waiting: boolean }
+type Phase = "off" | "booting" | "desktop" | "bsod" | "black";
+/** Camera push-in on one window; scale null = auto-fit. */
+interface CameraState { win: string; scale: number | null; seq: number }
+/** Full-screen black title/time card overlay. */
+interface CardState { title: string; sub: string; seq: number; leaving: boolean }
+/** Scripted fake mouse. target is resolved by the player before it moves. */
+interface CursorTarget { type: "icon" | "win" | "start" | "send" | "close"; win: string }
+interface CursorState {
+  visible: boolean;
+  target: CursorTarget | null;
+  mode: "move" | "click" | "double";
+  seq: number;
+  pressed: boolean;
+  actionSeq: number;
+}
+
+interface StageState {
+  phase: Phase;
+  open: string[];
+  claudeMsgs: Msg[];
+  oicqMsgs: Msg[];
+  oicqPeer: string;
+  notepad: string;
+  posts: Post[];
+  caption: string;
+  captionSeq: number;
+  draft: string;
+  draftTarget: "claude" | "oicq" | null;
+  thinking: boolean;
+  clock: string;
+  work: WorkState | null;
+  camera: CameraState | null;
+  card: CardState | null;
+  cursor: CursorState;
+}
+
+const idleStage = (): StageState => ({
+  phase: "desktop",
+  open: ["claude"],
+  claudeMsgs: [{ id: 0, from: "Claude", text: "你好，我是 Claude。请问，现在是哪一年？", mine: false }],
+  oicqMsgs: [],
+  oicqPeer: "室友老王",
+  notepad: "",
+  posts: [],
+  caption: "",
+  captionSeq: 0,
+  draft: "",
+  draftTarget: null,
+  thinking: false,
+  clock: "2000-09-03 21:47",
+  work: null,
+  camera: null,
+  card: null,
+  cursor: { visible: false, target: null, mode: "move", seq: 0, pressed: false, actionSeq: 0 },
+});
+
+const blankStage = (): StageState => ({ ...idleStage(), open: [], claudeMsgs: [] });
+
+const WIN_TITLES: Record<string, string> = {
+  claude: "Claude.exe",
+  oicq: "OICQ",
+  notepad: "未命名 - 记事本",
+  bbs: "校园 BBS - Microsoft Internet Explorer",
+  browser: "网易 - Microsoft Internet Explorer",
+  work: "我的作品 - Microsoft Internet Explorer",
+  computer: "我的电脑",
+  recycle: "回收站",
+};
+
+/* ---------------- pixel-ish icons (inline SVG) ---------------- */
+
+function Icon({ kind, size = 34 }: { kind: string; size?: number }) {
+  const s = { width: size, height: size } as const;
+  switch (kind) {
+    case "computer":
+      return (<svg style={s} viewBox="0 0 32 32" aria-hidden><rect x="3" y="4" width="26" height="20" fill="#c0c0c0" stroke="#000" /><rect x="6" y="7" width="20" height="14" fill="#008080" /><rect x="6" y="7" width="20" height="5" fill="#00a8a8" /><rect x="12" y="24" width="8" height="3" fill="#c0c0c0" stroke="#000" /><rect x="8" y="27" width="16" height="2" fill="#c0c0c0" stroke="#000" /></svg>);
+    case "recycle":
+      return (<svg style={s} viewBox="0 0 32 32" aria-hidden><path d="M9 9h14l-1.6 19H10.6L9 9z" fill="#e8e8e8" stroke="#000" /><rect x="7" y="6" width="18" height="3" fill="#c0c0c0" stroke="#000" /><path d="M13 13v11M19 13v11" stroke="#808080" strokeWidth="2" /><circle cx="22" cy="5" r="3.4" fill="#fff" stroke="#000" /></svg>);
+    case "claude":
+      return (<svg style={s} viewBox="0 0 32 32" aria-hidden><rect x="4" y="4" width="24" height="24" fill="#1a1a2e" stroke="#000" /><g stroke="#f5b83d" strokeWidth="3" strokeLinecap="round"><path d="M16 8v16M9 12l14 8M23 12L9 20" /></g></svg>);
+    case "oicq":
+      return (<svg style={s} viewBox="0 0 32 32" aria-hidden><path d="M5 5h22v16H16l-7 6v-6H5z" fill="#fff" stroke="#000" /><circle cx="11" cy="13" r="2.2" fill="#1084d0" /><circle cx="16" cy="13" r="2.2" fill="#1084d0" /><circle cx="21" cy="13" r="2.2" fill="#1084d0" /></svg>);
+    case "notepad":
+      return (<svg style={s} viewBox="0 0 32 32" aria-hidden><rect x="7" y="3" width="18" height="26" fill="#fff" stroke="#000" /><rect x="7" y="3" width="18" height="5" fill="#000080" /><path d="M10 13h12M10 17h12M10 21h8" stroke="#808080" strokeWidth="1.6" /></svg>);
+    case "browser":
+      return (<svg style={s} viewBox="0 0 32 32" aria-hidden><circle cx="16" cy="16" r="12" fill="#7ec8e3" stroke="#000" /><ellipse cx="16" cy="16" rx="5.5" ry="12" fill="none" stroke="#1a5a8a" strokeWidth="1.6" /><path d="M4.5 12h23M4.5 20h23" stroke="#1a5a8a" strokeWidth="1.6" /></svg>);
+    case "bbs":
+      return (<svg style={s} viewBox="0 0 32 32" aria-hidden><rect x="4" y="5" width="24" height="22" fill="#ffffe1" stroke="#000" /><rect x="4" y="5" width="24" height="6" fill="#c00" /><path d="M8 16h16M8 20h16M8 24h10" stroke="#666" strokeWidth="1.8" /></svg>);
+    default:
+      return (<svg style={s} viewBox="0 0 32 32" aria-hidden><rect x="6" y="6" width="20" height="20" fill="#c0c0c0" stroke="#000" /></svg>);
+  }
+}
+
+/* ---------------- desktop stage ---------------- */
+
+type Aspect = "9:16" | "4:3" | "16:9";
+
+function defaultPos(win: string, aspect: Aspect): { left: number; top: number; width: number; height: number } {
+  const tall = aspect === "9:16";
+  switch (win) {
+    case "claude": return tall ? { left: 4, top: 9, width: 92, height: 66 } : { left: 20, top: 6, width: 60, height: 80 };
+    case "oicq": return tall ? { left: 6, top: 26, width: 88, height: 56 } : { left: 44, top: 20, width: 50, height: 70 };
+    case "notepad": return tall ? { left: 6, top: 14, width: 88, height: 52 } : { left: 24, top: 12, width: 52, height: 64 };
+    case "bbs": case "browser": case "work": return tall ? { left: 3, top: 8, width: 94, height: 74 } : { left: 10, top: 5, width: 80, height: 84 };
+    default: return tall ? { left: 8, top: 16, width: 84, height: 48 } : { left: 28, top: 14, width: 46, height: 58 };
+  }
+}
+
+interface DesktopProps {
+  stage: StageState;
+  aspect: Aspect;
+  showCaption: boolean;
+  speed: number;
+  onStage: (fn: (s: StageState) => StageState) => void;
+  onCloseWindow?: (win: string) => void;
+}
+
+function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: DesktopProps) {
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [selectedIcon, setSelectedIcon] = useState<string | null>(null);
+  const [startOpen, setStartOpen] = useState(false);
+  const [posOverride, setPosOverride] = useState<Record<string, { left: number; top: number }>>({});
+  const [minimized, setMinimized] = useState<Record<string, boolean>>({});
+  const [maximized, setMaximized] = useState<string | null>(null);
+  const scrollRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const workFrameRef = useRef<HTMLIFrameElement | null>(null);
+  // Fake-mouse position in desktop % coordinates (inside the camera wrapper,
+  // so it zooms along with the scene like a real screen-recording push-in).
+  const [cursorPos, setCursorPos] = useState({ x: 62, y: 56 });
+  const camParamsRef = useRef({ s: 1, tx: 0, ty: 0 });
+  const lastActionSeqRef = useRef(stage.cursor.actionSeq);
+
+  const winTitle = useCallback((win: string): string => {
+    if (win === "oicq") return `OICQ - ${stage.oicqPeer}`;
+    if (win === "work" && stage.work) return `${stage.work.title} - Microsoft Internet Explorer`;
+    return WIN_TITLES[win] ?? win;
+  }, [stage.oicqPeer, stage.work]);
+
+  // Interactive work window: hand keyboard focus to the embedded page so a
+  // game can be played straight away when the script is waiting on it.
+  useEffect(() => {
+    if (stage.work?.waiting && stage.work.loaded) {
+      workFrameRef.current?.focus({ preventScroll: true });
+    }
+  }, [stage.work?.waiting, stage.work?.loaded, stage.work?.seq]);
+
+  useEffect(() => {
+    for (const key of ["claude", "oicq", "bbs"]) {
+      const el = scrollRefs.current[key];
+      if (el) el.scrollTop = el.scrollHeight;
+    }
+  }, [stage.claudeMsgs, stage.oicqMsgs, stage.posts, stage.draft, stage.thinking, stage.open]);
+
+  const bringFront = useCallback((win: string) => {
+    onStage((s) => (s.open[s.open.length - 1] === win ? s : { ...s, open: [...s.open.filter((w) => w !== win), win] }));
+  }, [onStage]);
+
+  const openWin = useCallback((win: string) => {
+    setMinimized((m) => ({ ...m, [win]: false }));
+    onStage((s) => ({ ...s, open: [...s.open.filter((w) => w !== win), win] }));
+  }, [onStage]);
+
+  const closeWin = useCallback((win: string) => {
+    onStage((s) => ({
+      ...s,
+      open: s.open.filter((w) => w !== win),
+      camera: s.camera?.win === win ? null : s.camera,
+    }));
+    onCloseWindow?.(win);
+  }, [onStage, onCloseWindow]);
+
+  const startDrag = (win: string) => (e: ReactPointerEvent) => {
+    if (maximized === win) return;
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const cur = posOverride[win] ?? defaultPos(win, aspect);
+    const startX = e.clientX, startY = e.clientY;
+    const move = (ev: PointerEvent) => {
+      const left = Math.min(86, Math.max(-4, cur.left + ((ev.clientX - startX) / rect.width) * 100));
+      const top = Math.min(88, Math.max(0, cur.top + ((ev.clientY - startY) / rect.height) * 100));
+      setPosOverride((p) => ({ ...p, [win]: { left, top } }));
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  /* ----- camera push-in -----
+     The target window's layout box shrinks as the wrapper scales up, so the
+     window always fills the frame exactly (nothing cropped) while its text
+     renders bigger — the reference videos' big-chat-box framing. */
+  const camWin = stage.camera && stage.open.includes(stage.camera.win) && !minimized[stage.camera.win]
+    ? stage.camera.win
+    : null;
+  let cam = { s: 1, tx: 0, ty: 0 };
+  let camLayout: { width: number; height: number } | null = null;
+  if (camWin && stage.camera) {
+    const base = defaultPos(camWin, aspect);
+    const pos = posOverride[camWin] ?? base;
+    const fit = Math.min(100 / base.width, 92 / base.height);
+    const s = stage.camera.scale ?? Math.min(1.9, Math.max(1.15, fit * 1.3));
+    camLayout = { width: 98 / s, height: 92 / s };
+    const cx = pos.left + camLayout.width / 2;
+    const cy = pos.top + camLayout.height / 2;
+    cam = { s, tx: 50 - s * cx, ty: 50 - s * cy };
+  }
+  useEffect(() => { camParamsRef.current = cam; });
+  useEffect(() => {
+    if (stage.camera) setMaximized((m) => (m === stage.camera?.win ? null : m));
+  }, [stage.camera]);
+
+  /* ----- fake mouse: measure the target, glide there, act on click ----- */
+  const cursor = stage.cursor;
+  useEffect(() => {
+    const t = cursor.target;
+    if (!cursor.visible || !t) return;
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+    const key = t.type === "start" ? "start" : `${t.type}-${t.win}`;
+    const el = stageEl.querySelector(`[data-cursor="${key}"]`);
+    if (!el) {
+      const p = defaultPos(t.win, aspect);
+      setCursorPos({ x: p.left + p.width / 2, y: p.top + p.height / 2 });
+      return;
+    }
+    const sr = stageEl.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    const fx = t.type === "win" ? 0.32 : 0.5;
+    const fy = t.type === "win" ? Math.min(0.5, 14 / Math.max(1, r.height)) : t.type === "icon" ? 0.42 : 0.5;
+    const sx = ((r.left + r.width * fx - sr.left) / sr.width) * 100;
+    const sy = ((r.top + r.height * fy - sr.top) / sr.height) * 100;
+    // Undo the camera transform: cursor lives in un-zoomed desktop coords.
+    const { s, tx, ty } = camParamsRef.current;
+    setCursorPos({ x: (sx - tx) / s, y: (sy - ty) / s });
+    // Only re-measure when a new mouse step arrives.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cursor.seq]);
+
+  useEffect(() => {
+    if (cursor.actionSeq === lastActionSeqRef.current) return;
+    lastActionSeqRef.current = cursor.actionSeq;
+    const t = cursor.target;
+    if (!t) return;
+    if (t.type === "icon") {
+      sfx.click();
+      if (cursor.mode === "double") openWin(t.win);
+      else setSelectedIcon(t.win);
+    } else if (t.type === "win") {
+      sfx.click();
+      bringFront(t.win);
+      if (cursor.mode === "double") setMaximized((m) => (m === t.win ? null : t.win));
+    } else if (t.type === "start") {
+      sfx.click();
+      setStartOpen((v) => !v);
+    } else if (t.type === "send") {
+      sfx.click();
+    } else if (t.type === "close") {
+      sfx.click();
+      closeWin(t.win);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cursor.actionSeq]);
+
+  if (stage.phase === "off") {
+    return (
+      <div className="win98 flex h-full w-full items-center justify-center bg-black">
+        <p className="px-6 text-center text-lg font-bold text-[#ff8000] sm:text-2xl">现在可以安全地关闭计算机了。</p>
+      </div>
+    );
+  }
+  if (stage.phase === "black") return <div className="h-full w-full bg-black" />;
+  if (stage.phase === "booting") {
+    return (
+      <div className="win98 flex h-full w-full flex-col bg-black p-5 text-[13px] leading-relaxed text-[#c0c0c0]">
+        <p>Award Modular BIOS v4.51PG, An Energy Star Ally</p>
+        <p>Pentium III 600MHz&nbsp;&nbsp;Memory Test : 65536K OK</p>
+        <p className="mt-4">Detecting IDE Primary Master ... ST320410A</p>
+        <p>Detecting IDE Primary Slave ... None</p>
+        <p className="mt-6 text-white">Starting Windows 98...</p>
+        <p className="win98-caret mt-1 text-white">▌</p>
+      </div>
+    );
+  }
+  if (stage.phase === "bsod") {
+    return (
+      <div className="win98 flex h-full w-full items-center justify-center bg-[#0000aa] p-6 text-[13px] leading-relaxed text-white sm:text-sm">
+        <div className="max-w-md">
+          <p className="mb-4 text-center"><span className="bg-[#c0c0c0] px-2 font-bold text-[#0000aa]">Windows</span></p>
+          <p>出现致命错误 0E 在 0028:C0011E36 中，当前应用程序将被终止。</p>
+          <p className="mt-3">* 按任意键终止当前应用程序。</p>
+          <p>* 再按 CTRL+ALT+DEL 重新启动计算机。您将丢失所有未保存的数据。</p>
+          <p className="mt-5 text-center">按任意键继续 <span className="win98-caret">▌</span></p>
+        </div>
+      </div>
+    );
+  }
+
+  const front = stage.open[stage.open.length - 1];
+  const clockTime = stage.clock.includes(" ") ? stage.clock.split(" ").pop() : stage.clock;
+  const icons: { id: string; label: string }[] = [
+    { id: "computer", label: "我的电脑" },
+    { id: "recycle", label: "回收站" },
+    { id: "claude", label: "Claude.exe" },
+    { id: "oicq", label: "OICQ" },
+    { id: "browser", label: "Internet Explorer" },
+    { id: "bbs", label: "校园 BBS" },
+    { id: "notepad", label: "记事本" },
+  ];
+
+  const windowBody = (win: string): ReactNode => {
+    if (win === "claude") {
+      return (
+        <div className="flex h-full flex-col">
+          <div ref={(el) => { scrollRefs.current.claude = el; }} className="win98-bevel-in m-1 flex-1 overflow-y-auto p-2 text-[13px] leading-relaxed text-black">
+            {stage.claudeMsgs.map((m) => (
+              <div key={m.id} className="mb-2">
+                <span className={m.mine ? "font-bold text-[#008000]" : "font-bold text-[#000080]"}>
+                  {m.mine ? "林小宇" : "Claude"}
+                </span>
+                <span className="text-[#808080]"> {clockTime}</span>
+                <div className="whitespace-pre-wrap break-words">{m.text}</div>
+              </div>
+            ))}
+            {stage.thinking && <div className="text-[#808080]">Claude 正在思考<span className="win98-caret">…</span></div>}
+          </div>
+          <div className="win98-bevel-in mx-1 mb-1 flex min-h-9 items-center px-2 text-[13px] text-black">
+            <span className="break-words">{stage.draftTarget === "claude" ? stage.draft : ""}</span>
+            <span className="win98-caret">▌</span>
+          </div>
+          <div className="flex items-center justify-between px-1 pb-1 text-[11px] text-black">
+            <span>奔腾III · 64MB 内存 · 离线运行</span>
+            <span className="win98-btn px-3 py-0.5" data-cursor="send-claude">发送</span>
+          </div>
+        </div>
+      );
+    }
+    if (win === "oicq") {
+      return (
+        <div className="flex h-full flex-col">
+          <div className="flex items-center gap-2 px-2 pt-1 text-[12px] text-black">
+            <Icon kind="oicq" size={18} />
+            <span>与 <b>{stage.oicqPeer}</b> 聊天中</span>
+            <span className="ml-auto text-[#808080]">OICQ 2000</span>
+          </div>
+          <div ref={(el) => { scrollRefs.current.oicq = el; }} className="win98-bevel-in m-1 flex-1 overflow-y-auto bg-[#ffffe1] p-2 text-[13px] leading-relaxed text-black">
+            {stage.oicqMsgs.map((m) => (
+              <div key={m.id} className="mb-2">
+                <span className={m.mine ? "font-bold text-[#008000]" : "font-bold text-[#0000ff]"}>{m.from}</span>
+                <span className="text-[#808080]"> {clockTime}</span>
+                <div className="whitespace-pre-wrap break-words">{m.text}</div>
+              </div>
+            ))}
+            {stage.oicqMsgs.length === 0 && <p className="text-[#808080]">暂无消息。好友上线时会有“嘀嘀”声。</p>}
+          </div>
+          <div className="win98-bevel-in mx-1 mb-1 flex min-h-9 items-center px-2 text-[13px] text-black">
+            <span className="break-words">{stage.draftTarget === "oicq" ? stage.draft : ""}</span>
+            <span className="win98-caret">▌</span>
+          </div>
+          <div className="flex justify-end px-1 pb-1">
+            <span className="win98-btn px-3 py-0.5 text-[12px] text-black" data-cursor="send-oicq">发送(S)</span>
+          </div>
+        </div>
+      );
+    }
+    if (win === "notepad") {
+      return (
+        <div className="flex h-full flex-col">
+          <div className="px-2 py-0.5 text-[12px] text-black">文件(F)&nbsp;&nbsp;编辑(E)&nbsp;&nbsp;搜索(S)&nbsp;&nbsp;帮助(H)</div>
+          <div className="win98-bevel-in m-1 flex-1 overflow-y-auto whitespace-pre-wrap break-words p-2 font-mono text-[13px] leading-relaxed text-black">
+            {stage.notepad}<span className="win98-caret">▌</span>
+          </div>
+        </div>
+      );
+    }
+    if (win === "bbs" || win === "browser") {
+      const isBbs = win === "bbs";
+      return (
+        <div className="flex h-full flex-col">
+          <div className="px-2 py-0.5 text-[12px] text-black">文件(F)&nbsp;&nbsp;编辑(E)&nbsp;&nbsp;查看(V)&nbsp;&nbsp;收藏(A)&nbsp;&nbsp;工具(T)</div>
+          <div className="flex items-center gap-1 px-1 pb-1 text-[12px] text-black">
+            <span>地址(D)：</span>
+            <span className="win98-bevel-in flex-1 truncate px-2 py-0.5">{isBbs ? "http://bbs.university.edu.cn" : "http://www.163.com"}</span>
+          </div>
+          <div ref={(el) => { scrollRefs.current.bbs = el; }} className="win98-bevel-in m-1 flex-1 overflow-y-auto bg-white p-3 text-[13px] leading-relaxed text-black">
+            {isBbs ? (
+              <>
+                <p className="mb-2 border-b-2 border-[#c00] pb-1 text-center text-base font-bold text-[#c00]">★ 校园 BBS ★</p>
+                {stage.posts.length === 0 && <p className="text-[#808080]">版面冷清，还没有新帖子。</p>}
+                {stage.posts.map((p) => (
+                  <div key={p.id} className="mb-3 border-b border-dashed border-[#c0c0c0] pb-2">
+                    <p className="font-bold text-[#000080]">{p.title}</p>
+                    {p.body && <p className="mt-0.5 whitespace-pre-wrap break-words">{p.body}</p>}
+                  </div>
+                ))}
+              </>
+            ) : (
+              <>
+                <p className="mb-2 text-center text-lg font-bold text-[#c00]">网 易 · 163.com</p>
+                <p className="text-center text-[#666]">中文上网第一站</p>
+                <div className="mx-auto mt-4 max-w-xs space-y-1.5 text-[#000080] underline">
+                  <p>· 新闻中心：互联网泡沫破裂，纳斯达克大跌</p>
+                  <p>· 免费邮箱：注册 163 邮箱送 25MB 空间</p>
+                  <p>· 个人主页：免费申请，建你自己的网站</p>
+                  <p>· 聊天室：今晚 8 点，校友专场</p>
+                </div>
+              </>
+            )}
+          </div>
+          <div className="px-2 pb-1 text-[11px] text-black">完成 · 本地 Intranet 区域</div>
+        </div>
+      );
+    }
+    if (win === "work") {
+      const work = stage.work;
+      return (
+        <div className="flex h-full flex-col">
+          <div className="px-2 py-0.5 text-[12px] text-black">文件(F)&nbsp;&nbsp;编辑(E)&nbsp;&nbsp;查看(V)&nbsp;&nbsp;收藏(A)&nbsp;&nbsp;工具(T)</div>
+          <div className="flex items-center gap-1 px-1 pb-1 text-[12px] text-black">
+            <span>地址(D)：</span>
+            <span className="win98-bevel-in min-w-0 flex-1 truncate px-2 py-0.5">{work ? work.url : "http://127.0.0.1/"}</span>
+            {work && (
+              <button
+                type="button"
+                aria-label="刷新作品网页"
+                className="win98-btn shrink-0 px-2 py-0.5 text-[12px] text-black"
+                style={{ minHeight: 0 }}
+                onClick={() => onStage((s) => (s.work ? { ...s, work: { ...s.work, seq: s.work.seq + 1, loaded: false } } : s))}
+              >
+                刷新
+              </button>
+            )}
+          </div>
+          <div className="win98-bevel-in relative m-1 min-h-0 flex-1 overflow-hidden bg-white">
+            {work ? (
+              <>
+                <iframe
+                  key={work.seq}
+                  ref={workFrameRef}
+                  title={work.title}
+                  src={work.url}
+                  className="h-full w-full border-0 bg-white"
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads"
+                  allow="local-network-access; autoplay; fullscreen; gamepad; clipboard-write"
+                  onLoad={() => {
+                    const seq = work.seq;
+                    // Hold the "正在连接" beat a moment even though loopback
+                    // answers instantly — that's the era feel on camera.
+                    window.setTimeout(() => {
+                      onStage((s) => (s.work && s.work.seq === seq ? { ...s, work: { ...s.work, loaded: true } } : s));
+                    }, 650);
+                  }}
+                />
+                {!work.loaded && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-white p-4 text-center text-[13px] text-black">
+                    <p>正在打开网页 {work.url} …</p>
+                    <div className="win98-bevel-in h-4 w-48 overflow-hidden" aria-hidden>
+                      <div className="win98-progress h-full w-1/3 bg-[#000080]" />
+                    </div>
+                    <p className="text-[#808080]">56K 猫正在努力，请稍候</p>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="p-4 text-[13px] leading-relaxed text-black">
+                <p className="font-bold">在这里展示你本地跑的作品。</p>
+                <p className="mt-2">在剧本里写一行：</p>
+                <p className="mt-1 break-all font-mono text-[12px]">打开网页 http://127.0.0.1:5173/ 标题=我的作品 等待点击</p>
+                <p className="mt-2 text-[#666]">先在本机把服务跑起来，再在同一台电脑的 Chrome 里打开本页。只支持 127.0.0.1。</p>
+              </div>
+            )}
+          </div>
+          <div className="flex items-center justify-between gap-2 px-2 pb-1 text-[11px] text-black">
+            <span className="truncate">
+              {work && !work.loaded ? "正在连接…" : work?.waiting ? "操作完点右上角 ×，剧情继续" : "完成 · 本地 Intranet 区域"}
+            </span>
+            {work?.waiting && <span className="shrink-0 font-bold text-[#000080]">等待你操作…</span>}
+          </div>
+        </div>
+      );
+    }
+    if (win === "computer") {
+      return (
+        <div className="win98-bevel-in m-1 flex-1 space-y-3 overflow-y-auto p-3 text-[13px] text-black">
+          {["3.5 英寸软盘 (A:)", "本地磁盘 (C:)", "本地磁盘 (D:)", "CD-ROM (E:)", "控制面板", "打印机"].map((d) => (
+            <p key={d} className="flex items-center gap-2"><Icon kind="computer" size={22} />{d}</p>
+          ))}
+        </div>
+      );
+    }
+    return (
+      <div className="win98-bevel-in m-1 flex-1 overflow-y-auto p-3 text-[13px] text-black">
+        <p>回收站是空的。</p>
+        <p className="mt-2 text-[#808080]">（有些东西删了，就再也找不回来了。）</p>
+      </div>
+    );
+  };
+
+  return (
+    <div
+      ref={stageRef}
+      className={`win98 relative h-full w-full select-none overflow-hidden bg-[#008080] ${cursor.visible && !stage.work?.waiting ? "cursor-none [&_*]:cursor-none!" : ""}`}
+      onPointerDown={() => { setStartOpen(false); setSelectedIcon(null); }}
+    >
+      {/* camera wrapper: everything in here zooms; caption stays outside */}
+      <div
+        className="absolute inset-0"
+        style={{
+          transform: `translate(${cam.tx}%, ${cam.ty}%) scale(${cam.s})`,
+          transformOrigin: "0 0",
+          transition: `transform ${0.95 / speed}s cubic-bezier(0.22, 0.61, 0.21, 1)`,
+        }}
+      >
+      {/* desktop icons */}
+      <div className="absolute left-1.5 top-1.5 flex flex-col flex-wrap gap-1" style={{ maxHeight: "calc(100% - 44px)" }}>
+        {icons.map((icon) => (
+          <button
+            key={icon.id}
+            type="button"
+            data-cursor={`icon-${icon.id}`}
+            aria-label={`打开${icon.label}`}
+            className={`win98-icon flex w-[68px] flex-col items-center gap-0.5 px-0.5 py-1 ${selectedIcon === icon.id ? "selected" : ""}`}
+            style={{ minHeight: 0 }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => { setSelectedIcon(icon.id); sfx.click(); }}
+            onDoubleClick={() => openWin(icon.id)}
+          >
+            <span className="win98-icon-img"><Icon kind={icon.id} /></span>
+            <span className="win98-icon-label px-0.5 text-center text-[11px] leading-tight">{icon.label}</span>
+          </button>
+        ))}
+      </div>
+
+      {/* windows */}
+      {stage.open.map((win, idx) => {
+        if (minimized[win]) return null;
+        const base = defaultPos(win, aspect);
+        const pos = posOverride[win] ?? base;
+        const isMax = maximized === win;
+        return (
+          <section
+            key={win}
+            aria-label={winTitle(win)}
+            data-cursor={`win-${win}`}
+            className="win98-bevel-out win98-window absolute flex flex-col p-[3px]"
+            style={isMax
+              ? { left: 0, top: 0, width: "100%", height: "calc(100% - 36px)", zIndex: 10 + idx }
+              : {
+                  left: `${pos.left}%`,
+                  top: `${pos.top}%`,
+                  width: `${camWin === win && camLayout ? camLayout.width : base.width}%`,
+                  height: `${camWin === win && camLayout ? camLayout.height : base.height}%`,
+                  zIndex: 10 + idx,
+                  transition: `width ${0.95 / speed}s cubic-bezier(0.22, 0.61, 0.21, 1), height ${0.95 / speed}s cubic-bezier(0.22, 0.61, 0.21, 1)`,
+                }}
+            onPointerDown={(e) => { e.stopPropagation(); bringFront(win); }}
+          >
+            <header
+              className={`flex cursor-move items-center gap-1.5 px-1.5 py-[3px] text-[12px] font-bold ${front === win ? "win98-titlebar" : "win98-titlebar inactive"}`}
+              onPointerDown={startDrag(win)}
+            >
+              <Icon kind={win === "work" ? "browser" : win} size={15} />
+              <span className="flex-1 truncate">{winTitle(win)}</span>
+              <button type="button" aria-label={`最小化${winTitle(win)}`} className="win98-btn px-1 text-[10px] leading-none text-black" style={{ minHeight: 14, height: 14, width: 16 }}
+                onPointerDown={(e) => e.stopPropagation()} onClick={() => setMinimized((m) => ({ ...m, [win]: true }))}>_</button>
+              <button type="button" aria-label={`${isMax ? "还原" : "最大化"}${winTitle(win)}`} className="win98-btn px-1 text-[10px] leading-none text-black" style={{ minHeight: 14, height: 14, width: 16 }}
+                onPointerDown={(e) => e.stopPropagation()} onClick={() => setMaximized(isMax ? null : win)}>□</button>
+              <button type="button" data-cursor={`close-${win}`} aria-label={`关闭${winTitle(win)}`} className="win98-btn px-1 text-[10px] font-bold leading-none text-black" style={{ minHeight: 14, height: 14, width: 16 }}
+                onPointerDown={(e) => e.stopPropagation()} onClick={() => closeWin(win)}>✕</button>
+            </header>
+            <div className="min-h-0 flex-1">{windowBody(win)}</div>
+          </section>
+        );
+      })}
+
+      {/* start menu */}
+      {startOpen && (
+        <div className="win98-bevel-out absolute bottom-9 left-0 z-50 flex w-52 text-[13px] text-black" onPointerDown={(e) => e.stopPropagation()}>
+          <div className="flex w-6 items-end justify-center bg-gradient-to-t from-[#000080] to-[#1084d0] pb-2">
+            <span className="rotate-180 text-[13px] font-bold tracking-widest text-white" style={{ writingMode: "vertical-rl" }}>Windows 98</span>
+          </div>
+          <div className="flex-1 py-1">
+            {(["claude", "oicq", "bbs", "browser", "work", "notepad"] as WinId[]).map((win) => (
+              <button key={win} type="button" className="flex w-full items-center gap-2 px-2 py-1.5 text-left hover:bg-[#000080] hover:text-white" style={{ minHeight: 0 }}
+                onClick={() => { openWin(win); setStartOpen(false); }}>
+                <Icon kind={win === "work" ? "browser" : win} size={20} />{WIN_TITLES[win]}
+              </button>
+            ))}
+            <div className="mx-1 my-1 border-t border-[#808080] border-b border-white" />
+            <button type="button" className="flex w-full items-center gap-2 px-2 py-1.5 text-left hover:bg-[#000080] hover:text-white" style={{ minHeight: 0 }}
+              onClick={() => { setStartOpen(false); sfx.shutdown(); onStage((s) => ({ ...s, phase: "off", open: [] })); }}>
+              <Icon kind="computer" size={20} />关闭系统…
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* taskbar */}
+      <div className="win98-bevel-out absolute inset-x-0 bottom-0 z-50 flex h-9 items-center gap-1 px-1" onPointerDown={(e) => e.stopPropagation()}>
+        <button
+          type="button"
+          data-cursor="start"
+          aria-label="开始菜单"
+          className={`win98-btn flex items-center gap-1 px-2 py-1 text-[13px] font-bold text-black ${startOpen ? "pressed" : ""}`}
+          style={{ minHeight: 0 }}
+          onClick={() => { sfx.click(); setStartOpen((v) => !v); }}
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden>
+            <path d="M1 3.5 7 2.6v4.9H1z" fill="#f65314" /><path d="M8.4 2.4 15 1.4v6.1H8.4z" fill="#7fba00" />
+            <path d="M1 8.9h6v4.9L1 12.9z" fill="#00a1f1" /><path d="M8.4 8.9H15V15l-6.6-.9z" fill="#ffbb00" />
+          </svg>
+          开始
+        </button>
+        <div className="flex min-w-0 flex-1 gap-1 overflow-hidden">
+          {stage.open.map((win) => (
+            <button
+              key={win}
+              type="button"
+              aria-label={`切换到${winTitle(win)}`}
+              className={`win98-btn flex min-w-0 items-center gap-1 truncate px-2 py-1 text-[12px] text-black ${front === win && !minimized[win] ? "pressed font-bold" : ""}`}
+              style={{ minHeight: 0 }}
+              onClick={() => {
+                if (minimized[win]) { setMinimized((m) => ({ ...m, [win]: false })); bringFront(win); }
+                else if (front === win) setMinimized((m) => ({ ...m, [win]: true }));
+                else bringFront(win);
+              }}
+            >
+              <Icon kind={win === "work" ? "browser" : win} size={15} />
+              <span className="truncate">{winTitle(win)}</span>
+            </button>
+          ))}
+        </div>
+        <div
+          className="flex shrink-0 items-center gap-1.5 px-2 py-1 text-[12px] text-black"
+          style={{ boxShadow: "inset -1px -1px #ffffff, inset 1px 1px #808080" }}
+          title={stage.clock}
+        >
+          <span aria-hidden>🔊</span>
+          <span>{clockTime}</span>
+        </div>
+      </div>
+
+      {/* scripted fake mouse */}
+      {cursor.visible && (
+        <div
+          aria-hidden
+          className="pointer-events-none absolute z-[80]"
+          style={{
+            left: `${cursorPos.x}%`,
+            top: `${cursorPos.y}%`,
+            transition: `left ${0.85 / speed}s cubic-bezier(0.3, 0.7, 0.25, 1), top ${0.85 / speed}s cubic-bezier(0.3, 0.7, 0.25, 1)`,
+          }}
+        >
+          {cursor.pressed && <span key={cursor.actionSeq} className="win98-click-ring" />}
+          <svg
+            width="22"
+            height="30"
+            viewBox="0 0 22 30"
+            style={{
+              transform: `translate(-2px, -1px) scale(${cursor.pressed ? 0.85 : 1})`,
+              transition: "transform 0.12s",
+              filter: "drop-shadow(1.5px 1.5px 0 rgba(0,0,0,0.45))",
+            }}
+          >
+            <path d="M3 1 L3 23 L8.5 18.5 L11.5 26 L14.5 24.5 L11.5 17 L18 17 Z" fill="#ffffff" stroke="#000000" strokeWidth="1.6" strokeLinejoin="round" />
+          </svg>
+        </div>
+      )}
+      </div>{/* /camera wrapper */}
+
+      {/* caption: outside the camera wrapper, never zooms */}
+      {showCaption && stage.caption && (
+        <div key={stage.captionSeq} className="caption-in pointer-events-none absolute inset-x-0 bottom-12 z-40 flex justify-center px-4">
+          <p className="douyin-caption max-w-full text-center text-[22px] font-black leading-snug text-white sm:text-[26px]">
+            {stage.caption}
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------- app ---------------- */
+
+interface Episode { slug: string; title: string; script: string; source: "builtin" | "edited" | "user" }
+
+const SNIPPETS: { label: string; text: string }[] = [
+  { label: "克劳德台词", text: "克劳德：" },
+  { label: "我说话", text: "我：" },
+  { label: "OICQ消息", text: "OICQ 昵称：" },
+  { label: "我发OICQ", text: "发送：" },
+  { label: "旁白字幕", text: "旁白：" },
+  { label: "打开窗口", text: "打开 克劳德" },
+  { label: "论坛帖子", text: "帖子 标题|正文" },
+  { label: "本地作品·停留", text: "打开网页 http://127.0.0.1:5173/ 标题=我的作品 停留=15" },
+  { label: "本地作品·可玩", text: "打开网页 http://127.0.0.1:5173/ 标题=我的作品 等待点击" },
+  { label: "镜头推近", text: "镜头 克劳德" },
+  { label: "镜头全景", text: "镜头 全景" },
+  { label: "黑屏时间卡", text: "黑屏卡 15:06" },
+  { label: "鼠标移动", text: "鼠标移动 记事本" },
+  { label: "鼠标点击", text: "鼠标点击 开始" },
+  { label: "鼠标双击", text: "鼠标双击 OICQ" },
+  { label: "等待", text: "等待 1" },
+  { label: "蓝屏", text: "蓝屏\n重启" },
+  { label: "拨号音", text: "音效 拨号" },
+];
+
+export function App() {
+  const queryClient = useQueryClient();
+  const saved = useQuery({ queryKey: ["episodes"], queryFn: () => api.listEpisodes({}) });
+
+  const episodes = useMemo<Episode[]>(() => {
+    const rows = saved.data?.episodes ?? [];
+    const bySlug = new Map(rows.map((r) => [r.slug, r]));
+    const list: Episode[] = BUILTIN_EPISODES.map((b) => {
+      const override = bySlug.get(b.slug);
+      // A saved copy identical to the built-in (e.g. just synced from
+      // GitHub before any repo edit) is not an edit.
+      const changed = override && (override.title !== b.title || override.script !== b.script);
+      return changed
+        ? { slug: b.slug, title: override.title, script: override.script, source: "edited" as const }
+        : { slug: b.slug, title: b.title, script: b.script, source: "builtin" as const };
+    });
+    for (const row of rows) {
+      if (!BUILTIN_EPISODES.some((b) => b.slug === row.slug)) {
+        list.push({ slug: row.slug, title: row.title, script: row.script, source: "user" });
+      }
+    }
+    return list;
+  }, [saved.data]);
+
+  const [selectedSlug, setSelectedSlug] = useState("ep1");
+  const [draftTitle, setDraftTitle] = useState(BUILTIN_EPISODES[0]?.title ?? "");
+  const [draftScript, setDraftScript] = useState(BUILTIN_EPISODES[0]?.script ?? "");
+  const [notice, setNotice] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmSync, setConfirmSync] = useState(false);
+  const [githubNotice, setGithubNotice] = useState("");
+
+  const selected = episodes.find((e) => e.slug === selectedSlug) ?? episodes[0];
+  const dirty = selected ? draftTitle !== selected.title || draftScript !== selected.script : false;
+  const parsed = useMemo(() => parseScript(draftScript), [draftScript]);
+
+  const selectEpisode = (ep: Episode) => {
+    stopPlayback();
+    setSelectedSlug(ep.slug);
+    setDraftTitle(ep.title);
+    setDraftScript(ep.script);
+    setConfirmDelete(false);
+    setNotice("");
+    resetStage();
+  };
+
+  const save = useMutation({
+    mutationFn: () => api.saveEpisode({ slug: selectedSlug, title: draftTitle.trim(), script: draftScript }),
+    onSuccess: () => {
+      setNotice("已保存。下次打开还在。");
+      void queryClient.invalidateQueries({ queryKey: ["episodes"] });
+    },
+    onError: (e) => setNotice(`保存失败：${e instanceof Error ? e.message : "请重试"}`),
+  });
+
+  const createEpisode = useMutation({
+    mutationFn: async (input: { title: string; script: string }) => {
+      const slug = `user-${Date.now().toString(36)}`;
+      await api.saveEpisode({ slug, title: input.title, script: input.script });
+      return slug;
+    },
+    onSuccess: async (slug) => {
+      await queryClient.invalidateQueries({ queryKey: ["episodes"] });
+      setSelectedSlug(slug);
+      setNotice("新的一集已建好，改完记得保存。");
+    },
+    onError: (e) => setNotice(`新建失败：${e instanceof Error ? e.message : "请重试"}`),
+  });
+
+  // When a freshly created episode arrives from the server, load it into the editor.
+  const loadedSlugRef = useRef("ep1");
+  useEffect(() => {
+    if (selected && loadedSlugRef.current !== selected.slug) {
+      loadedSlugRef.current = selected.slug;
+      setDraftTitle(selected.title);
+      setDraftScript(selected.script);
+    }
+  }, [selected]);
+
+  const remove = useMutation({
+    mutationFn: () => api.deleteEpisode({ slug: selectedSlug }),
+    onSuccess: async () => {
+      setConfirmDelete(false);
+      await queryClient.invalidateQueries({ queryKey: ["episodes"] });
+      const builtin = BUILTIN_EPISODES.find((b) => b.slug === selectedSlug);
+      if (builtin) {
+        setDraftTitle(builtin.title);
+        setDraftScript(builtin.script);
+        setNotice("已恢复成内置版本。");
+      } else {
+        const first = BUILTIN_EPISODES[0];
+        if (first) {
+          loadedSlugRef.current = first.slug;
+          setSelectedSlug(first.slug);
+          setDraftTitle(first.title);
+          setDraftScript(first.script);
+        }
+        setNotice("已删除这一集。");
+      }
+    },
+    onError: (e) => setNotice(`删除失败：${e instanceof Error ? e.message : "请重试"}`),
+  });
+
+  /* ----- GitHub maintenance (h-yu-u/screenlife) ----- */
+  const syncGithub = useMutation({
+    mutationFn: () => api.syncFromGithub({}),
+    onSuccess: async (data) => {
+      setConfirmSync(false);
+      await queryClient.invalidateQueries({ queryKey: ["episodes"] });
+      const current = data.episodes.find((e) => e.slug === selectedSlug);
+      if (current) {
+        setDraftTitle(current.title);
+        setDraftScript(current.script);
+      }
+      setGithubNotice(`已从 GitHub 同步 ${data.episodes.length} 集，仓库里是最新版。`);
+    },
+    onError: (e) => {
+      setConfirmSync(false);
+      setGithubNotice(`同步失败：${e instanceof Error ? e.message : "请重试"}`);
+    },
+  });
+
+  // Repo file name for an episode: ep1 -> scripts/ep01.txt, others slug.txt.
+  const repoFileName = (slug: string) => {
+    const m = slug.match(/^ep(\d+)$/);
+    return m ? `ep${(m[1] ?? "").padStart(2, "0")}.txt` : `${slug}.txt`;
+  };
+
+  const exportEpisode = () => {
+    const blob = new Blob([draftScript.replace(/\n*$/, "\n")], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = repoFileName(selectedSlug);
+    a.click();
+    URL.revokeObjectURL(url);
+    setGithubNotice(`已导出 ${repoFileName(selectedSlug)}，覆盖到仓库 scripts/ 里提交即可。`);
+  };
+
+  const importEpisode = async (file: File) => {
+    const text = (await file.text()).replace(/\n$/, "");
+    if (text.length > 60000) {
+      setGithubNotice("这个文件太长了，不像一集剧本，没导入。");
+      return;
+    }
+    setDraftScript(text);
+    setGithubNotice(`已把 ${file.name} 载入「${draftTitle}」的编辑框，检查后点保存。`);
+  };
+
+  /* ----- player ----- */
+  const [stage, setStage] = useState<StageState>(idleStage);
+  const [stageKey, setStageKey] = useState(0);
+  const [aspect, setAspect] = useState<Aspect>("9:16");
+  const [playing, setPlaying] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [speed, setSpeed] = useState(1);
+  const [mutedState, setMutedState] = useState(false);
+  const [showCaption, setShowCaption] = useState(true);
+  const [progress, setProgress] = useState<{ idx: number; total: number } | null>(null);
+  const [finished, setFinished] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [countdown, setCountdown] = useState<number | null>(null);
+
+  const runRef = useRef(0);
+  const pausedRef = useRef(false);
+  const speedRef = useRef(1);
+  const msgIdRef = useRef(1);
+  const sessionRef = useRef<{ steps: Step[]; idx: number } | null>(null);
+  // Bumped when the user closes the work window by hand, so a web step that
+  // is staying / waiting on interaction can hand control back to the script.
+  const workClosedRef = useRef(0);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // Latest stage for step execution (front window, open windows) without
+  // re-creating execStep on every render.
+  const stageRef = useRef(stage);
+  stageRef.current = stage;
+
+  const patchStage = useCallback((fn: (s: StageState) => StageState) => setStage(fn), []);
+
+  const resetStage = useCallback(() => {
+    setStage(idleStage());
+    setStageKey((k) => k + 1);
+    setProgress(null);
+    setFinished(false);
+    sessionRef.current = null;
+  }, []);
+
+  const wait = useCallback(async (ms: number, run: number): Promise<boolean> => {
+    let remaining = ms;
+    let last = performance.now();
+    while (remaining > 0) {
+      if (runRef.current !== run) return false;
+      await new Promise((r) => setTimeout(r, 30));
+      const now = performance.now();
+      if (!pausedRef.current) remaining -= (now - last) * speedRef.current;
+      last = now;
+    }
+    return runRef.current === run;
+  }, []);
+
+  const ensureOpen = useCallback((win: WinId) => {
+    setStage((s) => ({ ...s, phase: s.phase === "desktop" ? s.phase : "desktop", open: [...s.open.filter((w) => w !== win), win] }));
+  }, []);
+
+  const execStep = useCallback(async (step: Step, run: number): Promise<boolean> => {
+    const alive = () => runRef.current === run;
+    switch (step.kind) {
+      case "boot": {
+        setStage((s) => ({ ...s, phase: "booting", open: [], camera: null, card: null }));
+        if (!(await wait(1700, run))) return false;
+        sfx.startup();
+        setStage((s) => ({ ...s, phase: "desktop" }));
+        return wait(900, run);
+      }
+      case "restart": {
+        setStage((s) => ({ ...s, phase: "booting", open: [], camera: null, card: null, caption: s.caption }));
+        if (!(await wait(1500, run))) return false;
+        sfx.startup();
+        setStage((s) => ({ ...s, phase: "desktop" }));
+        return wait(700, run);
+      }
+      case "shutdown":
+        sfx.shutdown();
+        setStage((s) => ({ ...s, phase: "off", open: [], camera: null, card: null }));
+        return wait(1200, run);
+      case "black":
+        setStage((s) => ({ ...s, phase: "black", open: [], camera: null, card: null }));
+        return wait(500, run);
+      case "bsod":
+        sfx.bsod();
+        setStage((s) => ({ ...s, phase: "bsod", open: [], camera: null, card: null }));
+        return wait(2100, run);
+      case "wait":
+        return wait(step.secs * 1000, run);
+      case "open":
+        ensureOpen(step.win);
+        sfx.click();
+        return wait(550, run);
+      case "close":
+        setStage((s) => ({
+          ...s,
+          open: s.open.filter((w) => w !== step.win),
+          camera: s.camera?.win === step.win ? null : s.camera,
+        }));
+        return wait(350, run);
+      case "caption":
+        setStage((s) => ({ ...s, caption: step.text, captionSeq: s.captionSeq + 1 }));
+        return wait(Math.min(2800, Math.max(900, step.text.length * 85)), run);
+      case "clock":
+        setStage((s) => ({ ...s, clock: step.label }));
+        return wait(120, run);
+      case "sound":
+        playNamed(step.name);
+        return wait(step.name === "拨号" ? 2700 : 500, run);
+      case "clear":
+        setStage((s) => ({ ...s, claudeMsgs: [], oicqMsgs: [], posts: [], notepad: "", caption: "", camera: null, card: null }));
+        return wait(300, run);
+      case "claude": {
+        ensureOpen("claude");
+        setStage((s) => ({ ...s, thinking: true }));
+        if (!(await wait(700, run))) return false;
+        const id = msgIdRef.current++;
+        setStage((s) => ({ ...s, thinking: false, claudeMsgs: [...s.claudeMsgs, { id, from: "Claude", text: "", mine: false }] }));
+        for (let i = 1; i <= step.text.length; i++) {
+          if (!alive()) return false;
+          const partial = step.text.slice(0, i);
+          setStage((s) => ({ ...s, claudeMsgs: s.claudeMsgs.map((m) => (m.id === id ? { ...m, text: partial } : m)) }));
+          if (!(await wait(75, run))) return false;
+        }
+        return wait(600, run);
+      }
+      case "me":
+      case "send": {
+        const target = step.kind === "me" ? "claude" : "oicq";
+        ensureOpen(target);
+        setStage((s) => ({ ...s, draft: "", draftTarget: target }));
+        for (let i = 1; i <= step.text.length; i++) {
+          if (!alive()) return false;
+          setStage((s) => ({ ...s, draft: step.text.slice(0, i) }));
+          if (i % 2 === 0) sfx.key();
+          if (!(await wait(95, run))) return false;
+        }
+        if (!(await wait(350, run))) return false;
+        sfx.send();
+        const id = msgIdRef.current++;
+        setStage((s) => ({
+          ...s,
+          draft: "",
+          draftTarget: null,
+          claudeMsgs: target === "claude" ? [...s.claudeMsgs, { id, from: "林小宇", text: step.text, mine: true }] : s.claudeMsgs,
+          oicqMsgs: target === "oicq" ? [...s.oicqMsgs, { id, from: "林小宇", text: step.text, mine: true }] : s.oicqMsgs,
+        }));
+        return wait(500, run);
+      }
+      case "oicq": {
+        setStage((s) => ({ ...s, oicqPeer: step.peer, phase: "desktop", open: [...s.open.filter((w) => w !== "oicq"), "oicq"] }));
+        sfx.didi();
+        const id = msgIdRef.current++;
+        setStage((s) => ({ ...s, oicqMsgs: [...s.oicqMsgs, { id, from: step.peer, text: step.text, mine: false }] }));
+        return wait(1100 + step.text.length * 55, run);
+      }
+      case "notepad": {
+        ensureOpen("notepad");
+        for (let i = 1; i <= step.text.length; i++) {
+          if (!alive()) return false;
+          const ch = step.text[i - 1] ?? "";
+          setStage((s) => ({ ...s, notepad: s.notepad + ch }));
+          if (i % 3 === 0) sfx.key();
+          if (!(await wait(65, run))) return false;
+        }
+        return wait(500, run);
+      }
+      case "bbs": {
+        ensureOpen("bbs");
+        sfx.click();
+        const id = msgIdRef.current++;
+        setStage((s) => ({ ...s, posts: [...s.posts, { id, title: step.title, body: step.body }] }));
+        return wait(Math.min(3500, 1200 + (step.title.length + step.body.length) * 45), run);
+      }
+      case "web": {
+        const closedBefore = workClosedRef.current;
+        sfx.click();
+        setStage((s) => ({
+          ...s,
+          phase: "desktop",
+          open: [...s.open.filter((w) => w !== "work"), "work"],
+          work: {
+            url: step.url,
+            title: step.title,
+            seq: (s.work?.seq ?? 0) + 1,
+            loaded: false,
+            waiting: step.waitClick,
+          },
+        }));
+        // Let the "正在连接" beat play before the stay clock starts.
+        if (!(await wait(1000, run))) return false;
+        if (step.waitClick) {
+          // Script holds here while the user plays in the window; closing
+          // it with the × (in-world) resumes the story.
+          while (workClosedRef.current === closedBefore) {
+            if (!alive()) return false;
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          setStage((s) => (s.work ? { ...s, work: { ...s.work, waiting: false } } : s));
+          return wait(350, run);
+        }
+        if (step.staySecs !== null) {
+          // Timed showcase: auto-close at the end, or earlier if the user
+          // closes the window by hand.
+          let remaining = step.staySecs * 1000;
+          let last = performance.now();
+          while (remaining > 0 && workClosedRef.current === closedBefore) {
+            if (!alive()) return false;
+            await new Promise((r) => setTimeout(r, 40));
+            const now = performance.now();
+            if (!pausedRef.current) remaining -= (now - last) * speedRef.current;
+            last = now;
+          }
+          if (!alive()) return false;
+          setStage((s) => ({ ...s, open: s.open.filter((w) => w !== "work") }));
+          return wait(350, run);
+        }
+        // No stay / wait: window stays up, story rolls on; 关闭网页 closes it.
+        return wait(300, run);
+      }
+      case "camera": {
+        if (step.win) {
+          ensureOpen(step.win);
+          setStage((s) => ({
+            ...s,
+            camera: { win: step.win as string, scale: step.scale, seq: (s.camera?.seq ?? 0) + 1 },
+          }));
+        } else {
+          setStage((s) => ({ ...s, camera: null }));
+        }
+        // Let the push-in / pull-back finish before the next line lands.
+        return wait(1000, run);
+      }
+      case "card": {
+        const seq = (stageRef.current.card?.seq ?? 0) + 1;
+        setStage((s) => ({ ...s, card: { title: step.title, sub: step.sub, seq, leaving: false } }));
+        if (!(await wait(step.staySecs * 1000, run))) return false;
+        setStage((s) => (s.card?.seq === seq ? { ...s, card: { ...s.card, leaving: true } } : s));
+        if (!(await wait(320, run))) return false;
+        setStage((s) => (s.card?.seq === seq ? { ...s, card: null } : s));
+        return wait(150, run);
+      }
+      case "mouseHide":
+        setStage((s) => ({ ...s, cursor: { ...s.cursor, visible: false, pressed: false } }));
+        return wait(200, run);
+      case "mouse": {
+        const cur = stageRef.current;
+        const front = cur.open[cur.open.length - 1] ?? "claude";
+        let target: CursorTarget;
+        if (step.target === "start") target = { type: "start", win: "start" };
+        else if (step.target === "send") target = { type: "send", win: front === "oicq" ? "oicq" : "claude" };
+        else if (step.target === "close") target = { type: "close", win: front };
+        else if (step.target === "computer" || step.target === "recycle") target = { type: "icon", win: step.target };
+        else target = { type: cur.open.includes(step.target) ? "win" : "icon", win: step.target };
+        setStage((s) => ({
+          ...s,
+          phase: s.phase === "desktop" ? s.phase : "desktop",
+          cursor: { ...s.cursor, visible: true, target, mode: step.mode, seq: s.cursor.seq + 1, pressed: false },
+        }));
+        // Glide time matches the cursor CSS transition in Desktop.
+        if (!(await wait(920, run))) return false;
+        if (step.mode === "move") return wait(180, run);
+        const press = (act: boolean) =>
+          setStage((s) => ({
+            ...s,
+            cursor: { ...s.cursor, pressed: true, actionSeq: act ? s.cursor.actionSeq + 1 : s.cursor.actionSeq },
+          }));
+        const release = () => setStage((s) => ({ ...s, cursor: { ...s.cursor, pressed: false } }));
+        if (step.mode === "double") {
+          press(false);
+          if (!(await wait(150, run))) return false;
+          release();
+          if (!(await wait(140, run))) return false;
+        }
+        press(true);
+        if (!(await wait(220, run))) return false;
+        release();
+        return wait(260, run);
+      }
+      case "end":
+        return wait(400, run);
+    }
+  }, [ensureOpen, wait]);
+
+  const startSession = useCallback(() => {
+    const { steps } = parseScript(draftScript);
+    sessionRef.current = { steps, idx: 0 };
+    setStage(blankStage());
+    setStageKey((k) => k + 1);
+    setFinished(false);
+    setProgress({ idx: 0, total: steps.length });
+    return steps;
+  }, [draftScript]);
+
+  const play = useCallback(async () => {
+    unlockAudio();
+    const run = ++runRef.current;
+    pausedRef.current = false;
+    setPaused(false);
+    const steps = startSession();
+    setPlaying(true);
+    const session = sessionRef.current;
+    if (!session) return;
+    while (session.idx < steps.length) {
+      if (runRef.current !== run) return;
+      const step = steps[session.idx];
+      if (!step) break;
+      setProgress({ idx: session.idx + 1, total: steps.length });
+      const ok = await execStep(step, run);
+      if (!ok || runRef.current !== run) return;
+      session.idx++;
+    }
+    if (runRef.current === run) {
+      setPlaying(false);
+      setFinished(true);
+    }
+  }, [execStep, startSession]);
+
+  const stepOnce = useCallback(async () => {
+    unlockAudio();
+    if (playing) return;
+    let session = sessionRef.current;
+    if (!session || session.idx >= session.steps.length) {
+      startSession();
+      session = sessionRef.current;
+      if (!session) return;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    const run = ++runRef.current;
+    pausedRef.current = false;
+    setPaused(false);
+    const step = session.steps[session.idx];
+    if (!step) return;
+    setProgress({ idx: session.idx + 1, total: session.steps.length });
+    const ok = await execStep(step, run);
+    if (ok) {
+      session.idx++;
+      if (session.idx >= session.steps.length) setFinished(true);
+    }
+  }, [execStep, playing, startSession]);
+
+  function stopPlayback() {
+    runRef.current++;
+    setPlaying(false);
+    setPaused(false);
+    pausedRef.current = false;
+  }
+
+  const togglePause = () => {
+    pausedRef.current = !pausedRef.current;
+    setPaused(pausedRef.current);
+  };
+
+  const enterRecording = () => {
+    unlockAudio();
+    setRecording(true);
+    setCountdown(3);
+  };
+
+  useEffect(() => {
+    if (countdown === null) return;
+    if (countdown === 0) {
+      setCountdown(null);
+      void play();
+      return;
+    }
+    const t = setTimeout(() => setCountdown((c) => (c === null ? null : c - 1)), 650);
+    return () => clearTimeout(t);
+  }, [countdown, play]);
+
+  useEffect(() => {
+    if (!recording) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setRecording(false);
+        setCountdown(null);
+        stopPlayback();
+      }
+      if (e.key === " ") {
+        e.preventDefault();
+        if (playing) togglePause();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [recording, playing]);
+
+  const insertSnippet = (text: string) => {
+    const el = textareaRef.current;
+    if (!el) {
+      setDraftScript((s) => `${s.replace(/\n*$/, "\n")}${text}`);
+      return;
+    }
+    const start = el.selectionStart ?? draftScript.length;
+    const before = draftScript.slice(0, start);
+    const after = draftScript.slice(el.selectionEnd ?? start);
+    const prefix = before && !before.endsWith("\n") ? "\n" : "";
+    const next = `${before}${prefix}${text}${after.startsWith("\n") || !after ? after : `\n${after}`}`;
+    setDraftScript(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const pos = before.length + prefix.length + text.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  const stageBox = (
+    <div
+      className="relative mx-auto w-full overflow-hidden bg-black shadow-[0_18px_50px_rgba(0,0,0,0.45)]"
+      style={{
+        aspectRatio: aspect.replace(":", " / "),
+        maxWidth: recording ? `min(100vw, calc(100dvh * ${aspect === "9:16" ? "9 / 16" : aspect === "4:3" ? "4 / 3" : "16 / 9"}))` : aspect === "9:16" ? 430 : aspect === "4:3" ? 780 : 900,
+        maxHeight: recording ? "100dvh" : undefined,
+      }}
+    >
+      <Desktop
+        key={stageKey}
+        stage={stage}
+        aspect={aspect}
+        showCaption={showCaption}
+        speed={speed}
+        onStage={patchStage}
+        onCloseWindow={(win) => { if (win === "work") workClosedRef.current++; }}
+      />
+      {stage.card && (
+        <div
+          key={stage.card.seq}
+          className={`absolute inset-0 z-[55] flex flex-col items-center justify-center bg-black px-6 text-center ${stage.card.leaving ? "card-leaving" : "card-in"}`}
+          role="status"
+          aria-label={stage.card.sub ? `${stage.card.title}，${stage.card.sub}` : stage.card.title}
+        >
+          <p className={`break-words font-black tracking-wide text-white ${stage.card.title.length > 8 ? "text-3xl sm:text-4xl" : "text-5xl sm:text-6xl"}`}>
+            {stage.card.title}
+          </p>
+          {stage.card.sub && <p className="mt-3 break-words text-base text-white/65 sm:text-lg">{stage.card.sub}</p>}
+        </div>
+      )}
+      {countdown !== null && countdown > 0 && (
+        <div className="absolute inset-0 z-[60] flex items-center justify-center bg-black/55">
+          <span className="text-8xl font-black text-white">{countdown}</span>
+        </div>
+      )}
+    </div>
+  );
+
+  if (recording) {
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black">
+        {stageBox}
+        <button
+          type="button"
+          aria-label="退出录制模式"
+          className="absolute right-3 top-3 z-[70] rounded-full bg-white/10 px-3 py-1.5 text-sm text-white/70"
+          onClick={() => { setRecording(false); setCountdown(null); stopPlayback(); }}
+        >
+          退出录制 (Esc)
+        </button>
+      </div>
+    );
+  }
+
+  const estSecs = Math.round(estimateSecs(parsed.steps));
+  const est = estSecs >= 60 ? `${Math.floor(estSecs / 60)} 分 ${String(estSecs % 60).padStart(2, "0")} 秒` : `${estSecs} 秒`;
+
+  return (
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+      <main className="mx-auto max-w-7xl px-3 pb-10 pt-3 sm:px-5">
+        <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_450px]">
+          {/* stage + controls */}
+          <section aria-label="桌面舞台">
+            {stageBox}
+
+            <div className="mx-auto mt-3 w-full" style={{ maxWidth: aspect === "9:16" ? 430 : aspect === "4:3" ? 780 : 900 }}>
+              <div className="flex flex-wrap items-center gap-2">
+                {!playing ? (
+                  <button type="button" onClick={() => void play()} className="rounded-lg bg-[var(--accent)] px-5 py-2.5 font-bold text-[var(--on-accent)]">
+                    ▶ 播放{finished ? "（重播）" : ""}
+                  </button>
+                ) : (
+                  <button type="button" onClick={togglePause} className="rounded-lg bg-[var(--accent)] px-5 py-2.5 font-bold text-[var(--on-accent)]">
+                    {paused ? "▶ 继续" : "⏸ 暂停"}
+                  </button>
+                )}
+                <button type="button" onClick={() => void stepOnce()} disabled={playing} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 disabled:opacity-40">
+                  单步
+                </button>
+                <button type="button" onClick={() => { stopPlayback(); resetStage(); }} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
+                  重置桌面
+                </button>
+                <button type="button" onClick={enterRecording} className="rounded-lg bg-[#c0392b] px-4 py-2.5 font-bold text-white">
+                  ● 录制模式
+                </button>
+                <label className="ml-auto flex items-center gap-1.5 text-sm text-[var(--dim)]">
+                  速度
+                  <select
+                    aria-label="播放速度"
+                    value={speed}
+                    onChange={(e) => { const v = Number(e.target.value); setSpeed(v); speedRef.current = v; }}
+                    className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[var(--text)]"
+                  >
+                    <option value={0.5}>0.5x</option>
+                    <option value={1}>1x</option>
+                    <option value={1.5}>1.5x</option>
+                    <option value={2}>2x</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+                <div className="flex overflow-hidden rounded-lg border border-[var(--border)]" role="group" aria-label="舞台比例">
+                  {(["9:16", "4:3", "16:9"] as Aspect[]).map((a) => (
+                    <button
+                      key={a}
+                      type="button"
+                      aria-pressed={aspect === a}
+                      onClick={() => setAspect(a)}
+                      className={`px-3 py-1.5 ${aspect === a ? "bg-[var(--accent)] font-bold text-[var(--on-accent)]" : "bg-[var(--surface)]"}`}
+                    >
+                      {a}{a === "9:16" ? " 竖屏" : ""}
+                    </button>
+                  ))}
+                </div>
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <input type="checkbox" checked={showCaption} onChange={(e) => setShowCaption(e.target.checked)} className="h-4 w-4" />
+                  旁白字幕
+                </label>
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={!mutedState}
+                    onChange={(e) => { setMutedState(!e.target.checked); setMuted(!e.target.checked); }}
+                    className="h-4 w-4"
+                  />
+                  音效
+                </label>
+                <span className="ml-auto text-[var(--dim)]" role="status">
+                  {progress ? `第 ${progress.idx}/${progress.total} 步` : `${parsed.steps.length} 步 · 约 ${est}`}
+                  {finished && !playing ? " · 演完了" : ""}
+                </span>
+              </div>
+              {progress && (
+                <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--border)]" aria-hidden>
+                  <div className="h-full bg-[var(--accent)] transition-all" style={{ width: `${(progress.idx / Math.max(1, progress.total)) * 100}%` }} />
+                </div>
+              )}
+              <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+                录抖音：选 <b className="text-[var(--text)]">9:16 竖屏</b>，点「录制模式」，3 秒倒计时后自动开演，
+                用手机录屏或 OBS 录这个窗口即可。桌面图标可以双击打开，窗口能拖动，开始菜单和关机都是真的。
+              </p>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                镜头与鼠标：<code className="text-[var(--text)]">镜头 OICQ</code> 推近到窗口（字变大，关键台词用），
+                <code className="text-[var(--text)]">镜头 全景</code> 拉回；<code className="text-[var(--text)]">黑屏卡 15:06</code> 是黑屏大字转场；
+                <code className="text-[var(--text)]">鼠标双击 OICQ</code>、<code className="text-[var(--text)]">鼠标点击 开始</code> 让假鼠标滑过去真的点，
+                <code className="text-[var(--text)]">鼠标隐藏</code> 收起来。第 1、7、8 集里已经埋了示范。
+              </p>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                展示本地作品：剧本里写 <code className="text-[var(--text)]">打开网页 http://127.0.0.1:5173/ 标题=我的作品 等待点击</code>，
+                桌面会弹出 IE 窗口真加载你的页面，剧情停住等你操作，玩完点窗口右上角 × 就接着演；
+                把「等待点击」换成 <code className="text-[var(--text)]">停留=15</code> 则是展示 15 秒自动关窗。
+                只支持 127.0.0.1，所以要先在本机把服务跑起来，并在<b className="text-[var(--text)]">同一台电脑的 Chrome</b> 里打开本页录制
+                （手机上打开时 127.0.0.1 指的是手机自己，连不到电脑）。
+              </p>
+            </div>
+          </section>
+
+          {/* episodes + editor */}
+          <section aria-label="剧集与剧本编辑" className="min-w-0">
+            <h2 className="text-base font-bold">剧集 · 《重生之我带 Claude 回 2000》<span className="ml-2 text-sm font-normal text-[var(--dim)]">每集约 3 分钟</span></h2>
+            {saved.isError && <p className="mt-1 text-sm text-[#c0392b]">保存的剧集没加载出来，先用内置的 8 集。</p>}
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {episodes.map((ep) => (
+                <button
+                  key={ep.slug}
+                  type="button"
+                  aria-pressed={ep.slug === selectedSlug}
+                  onClick={() => { loadedSlugRef.current = ep.slug; selectEpisode(ep); }}
+                  className={`rounded-full border px-3 py-1.5 text-sm ${ep.slug === selectedSlug ? "border-transparent bg-[var(--accent)] font-bold text-[var(--on-accent)]" : "border-[var(--border)] bg-[var(--surface)]"}`}
+                >
+                  {ep.title}
+                  {ep.source === "edited" && <span className="ml-1 text-xs opacity-75">已改</span>}
+                  {ep.source === "user" && <span className="ml-1 text-xs opacity-75">自创</span>}
+                </button>
+              ))}
+            </div>
+            <div className="mt-2 flex gap-2">
+              <button
+                type="button"
+                disabled={createEpisode.isPending}
+                onClick={() => createEpisode.mutate({
+                  title: `第${episodes.length + 1}集 · 未命名`,
+                  script: "# 新的一集，改完点保存\n时间 2001-09-01 21:00\n旁白：新学期开始了。\n打开 克劳德\n我：新学期，咱们干票大的\n克劳德：好。先说计划。\n等待 1\n结束",
+                })}
+                className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm disabled:opacity-40"
+              >
+                ＋ 新建一集
+              </button>
+              <button
+                type="button"
+                disabled={createEpisode.isPending}
+                onClick={() => createEpisode.mutate({ title: `${draftTitle} 副本`, script: draftScript })}
+                className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm disabled:opacity-40"
+              >
+                复制当前集
+              </button>
+            </div>
+
+            <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+              <p className="text-sm font-bold">
+                GitHub 维护 ·{" "}
+                <a
+                  href="https://github.com/h-yu-u/screenlife"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[var(--accent)] underline"
+                >
+                  h-yu-u/screenlife
+                </a>
+              </p>
+              <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                剧本以仓库为准：每集一个文件放在 <code className="text-[var(--text)]">scripts/</code>，
+                清单在 <code className="text-[var(--text)]">episodes.json</code>。在仓库改完提交，点同步拉最新版；
+                在这里改的，导出文件覆盖回仓库提交。播放器界面源码也在仓库的 <code className="text-[var(--text)]">player/</code>，
+                本机 <code className="text-[var(--text)]">npm run dev</code> 打开 127.0.0.1:2000 就能跑同一套界面。
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                {confirmSync ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={syncGithub.isPending}
+                      onClick={() => syncGithub.mutate()}
+                      className="rounded-lg bg-[var(--accent)] px-3 py-2 text-sm font-bold text-[var(--on-accent)] disabled:opacity-40"
+                    >
+                      {syncGithub.isPending ? "同步中…" : "确认同步（覆盖这里保存的同名集）"}
+                    </button>
+                    <button type="button" onClick={() => setConfirmSync(false)} className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm">
+                      算了
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmSync(true)}
+                    className="rounded-lg bg-[var(--accent)] px-3 py-2 text-sm font-bold text-[var(--on-accent)]"
+                  >
+                    从 GitHub 同步剧本
+                  </button>
+                )}
+                <button type="button" onClick={exportEpisode} className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm">
+                  导出当前集文件
+                </button>
+                <label className="cursor-pointer rounded-lg border border-[var(--border)] px-3 py-2 text-sm">
+                  导入剧本文件
+                  <input
+                    type="file"
+                    accept=".txt,.md,text/plain"
+                    aria-label="导入剧本文件"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void importEpisode(file);
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+              </div>
+              {githubNotice && <p className="mt-2 text-sm text-[var(--dim)]" role="status">{githubNotice}</p>}
+            </div>
+
+            <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+              <label htmlFor="ep-title" className="text-sm font-bold">标题</label>
+              <input
+                id="ep-title"
+                {...FIELDS.saveEpisode.title}
+                value={draftTitle}
+                onChange={(e) => setDraftTitle(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2"
+              />
+              <label htmlFor="ep-script" className="mt-3 block text-sm font-bold">
+                剧本 <span className="font-normal text-[var(--dim)]">（改完直接点播放预览，满意了再保存）</span>
+              </label>
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {SNIPPETS.map((s) => (
+                  <button key={s.label} type="button" onClick={() => insertSnippet(s.text)} className="rounded-md bg-[var(--bg)] px-2 py-1 text-xs text-[var(--dim)] hover:text-[var(--text)]" style={{ minHeight: 28 }}>
+                    ＋{s.label}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                id="ep-script"
+                {...FIELDS.saveEpisode.script}
+                ref={textareaRef}
+                value={draftScript}
+                onChange={(e) => setDraftScript(e.target.value)}
+                rows={20}
+                spellCheck={false}
+                className="mt-2 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-[13px] leading-relaxed"
+              />
+              {parsed.errors.length > 0 && (
+                <div className="mt-2 rounded-lg bg-[#c0392b]/10 px-3 py-2 text-sm text-[#c0392b]" role="alert">
+                  <p className="font-bold">这几行没看懂，播放时会跳过：</p>
+                  {parsed.errors.slice(0, 5).map((e) => (
+                    <p key={e.line} className="font-mono text-xs">第 {e.line} 行：{e.text}</p>
+                  ))}
+                </div>
+              )}
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={save.isPending || !draftTitle.trim()}
+                  onClick={() => save.mutate()}
+                  className="rounded-lg bg-[var(--accent)] px-4 py-2 font-bold text-[var(--on-accent)] disabled:opacity-40"
+                >
+                  {save.isPending ? "保存中…" : dirty ? "保存修改" : "已保存"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(draftScript).then(
+                      () => setNotice("剧本已复制。"),
+                      () => setNotice("复制失败，手动选中复制吧。"),
+                    );
+                  }}
+                  className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm"
+                >
+                  复制剧本
+                </button>
+                {selected && selected.source !== "builtin" && (
+                  confirmDelete ? (
+                    <>
+                      <button type="button" onClick={() => remove.mutate()} disabled={remove.isPending} className="rounded-lg bg-[#c0392b] px-3 py-2 text-sm font-bold text-white disabled:opacity-40">
+                        {selected.source === "edited" ? "确认恢复内置版" : "确认删除"}
+                      </button>
+                      <button type="button" onClick={() => setConfirmDelete(false)} className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm">算了</button>
+                    </>
+                  ) : (
+                    <button type="button" onClick={() => setConfirmDelete(true)} className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm text-[#c0392b]">
+                      {selected.source === "edited" ? "恢复内置版" : "删除这一集"}
+                    </button>
+                  )
+                )}
+                {dirty && <span className="text-sm text-[var(--dim)]">有未保存的修改</span>}
+              </div>
+              {notice && <p className="mt-2 text-sm text-[var(--dim)]" role="status">{notice}</p>}
+              <details className="mt-3">
+                <summary className="cursor-pointer text-sm font-bold">剧本怎么写</summary>
+                <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg bg-[var(--bg)] p-3 font-mono text-xs leading-relaxed">{DSL_HELP}</pre>
+              </details>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+  );
+}
