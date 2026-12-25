@@ -1,0 +1,16 @@
+{
+  "series": "示例：网吧来信",
+  "world": {
+    "hero": "阿杰",
+    "clock": "2003-07-12 22:10",
+    "apps": {
+      "claude": { "visible": false },
+      "oicq": { "name": "MSN", "version": "MSN Messenger 6.0" },
+      "bbs": { "name": "贴吧", "url": "http://bbs.example.com/wangba", "heading": "★ 街角网吧吧 ★" },
+      "browser": { "title": "搜狐 - Microsoft Internet Explorer", "url": "http://www.sohu.com", "heading": "搜 狐", "links": ["新闻：暑期档电影上映", "聊天室：今晚八点"] }
+    }
+  },
+  "episodes": [
+    { "slug": "ep1", "title": "第1集 · 陌生来信", "file": "ep01.txt" }
+  ]
+}

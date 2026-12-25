@@ -1,5 +1,6 @@
-// 独立版数据层：保存的剧集放在浏览器 localStorage，同步直接拉 GitHub 仓库。
-// 接口形状和 Muse Space 版的服务端 actions 保持一致，App.tsx 两边共用。
+// 独立版数据层：剧集清单和剧本来自仓库文件，网页里改过的剧集存在浏览器 localStorage，
+// 同步直接拉 GitHub 仓库。接口形状和 Muse Space 版的服务端 actions 保持一致，App.tsx 两边共用。
+import { isObject, readShow, type Show } from "./show";
 
 export interface SavedEpisode {
   slug: string;
@@ -8,103 +9,214 @@ export interface SavedEpisode {
   updated_at: string;
 }
 
-const STORAGE_KEY = "screenlife-player-episodes";
-const REPO_RAW = "https://raw.githubusercontent.com/h-yu-u/screenlife/main";
+export interface EpisodeText { slug: string; title: string; script: string }
 
-function load(): SavedEpisode[] {
+export interface LoadedShow {
+  show: Show;
+  /** Path of the manifest in the repo, and its folder ("" or ending in "/"). */
+  manifest: string;
+  dir: string;
+  episodes: EpisodeText[];
+}
+
+const REPO_RAW = "https://raw.githubusercontent.com/h-yu-u/screenlife/main";
+const SYNCED_KEY = "screenlife-player-synced";
+const MAX_SCRIPT = 60000;
+
+/** The first show was saved before the player knew about shows; its key must not change. */
+const storageKey = (show: string) =>
+  show === "claude2000" ? "screenlife-player-episodes" : `screenlife-player-episodes:${show}`;
+
+/* ---------------- repo files ---------------- */
+
+/** Repo files bundled at build time (hot-reloaded by npm run dev), keyed by repo path. */
+const bundled = Object.fromEntries(
+  Object.entries(
+    import.meta.glob<string>(
+      ["../../shows.json", "../../episodes.json", "../../scripts/*.txt", "../../shows/**/*.{json,txt}"],
+      { query: "?raw", import: "default", eager: true },
+    ),
+  ).map(([path, text]) => [path.replace("../../", ""), text]),
+);
+
+type Files = Record<string, string>;
+
+function parseJson(path: string, text: string): unknown {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (r): r is SavedEpisode =>
-        typeof r === "object" && r !== null &&
-        typeof (r as SavedEpisode).slug === "string" &&
-        typeof (r as SavedEpisode).title === "string" &&
-        typeof (r as SavedEpisode).script === "string",
-    );
+    return JSON.parse(text);
   } catch {
-    return [];
+    throw new Error(`${path} 不是合法的 JSON，先检查它。`);
   }
 }
 
-function store(rows: SavedEpisode[]): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(rows));
+function readIndex(text: string): { id: string; manifest: string }[] {
+  const index = parseJson("shows.json", text);
+  const list = isObject(index) && Array.isArray(index.shows) ? index.shows : [];
+  const seen = new Set<string>();
+  return list.map((entry: unknown, i) => {
+    if (!isObject(entry) || typeof entry.id !== "string" || !entry.id || typeof entry.manifest !== "string") {
+      throw new Error(`shows.json 的第 ${i + 1} 部剧缺少 id 或 manifest。`);
+    }
+    if (seen.has(entry.id)) throw new Error(`shows.json 里有两部剧的 id 都是 ${entry.id}。`);
+    seen.add(entry.id);
+    return { id: entry.id, manifest: entry.manifest };
+  });
 }
 
+const dirOf = (path: string) => path.replace(/[^/]*$/, "");
+
+/** Builds a show from its files; throws, naming the file, when one is missing or broken. */
+function buildShow(id: string, manifest: string, files: Files): { loaded: LoadedShow; warnings: string[] } {
+  const need = (path: string): string => {
+    const text = files[path];
+    if (text === undefined) throw new Error(`找不到 ${path}。`);
+    return text;
+  };
+  const { show, warnings } = readShow(id, parseJson(manifest, need(manifest)));
+  const dir = dirOf(manifest);
+  const episodes = show.episodes.map(({ slug, title, file }) => {
+    const script = need(dir + file).replace(/\r\n/g, "\n").replace(/\n$/, "");
+    if (script.length > MAX_SCRIPT) throw new Error(`${dir + file} 太长了，最多 ${MAX_SCRIPT} 字。`);
+    return { slug, title, script };
+  });
+  return { loaded: { show, manifest, dir, episodes }, warnings };
+}
+
+/** Bundled files under a show's folder, as one string, to tell whether a git pull changed them. */
+function fingerprint(manifest: string): string {
+  let h = 2166136261;
+  const files = [manifest];
+  try {
+    files.push(...readShow("", JSON.parse(bundled[manifest] ?? "")).show.episodes.map((e) => dirOf(manifest) + e.file));
+  } catch { /* not bundled, or broken: the manifest text alone decides */ }
+  for (const ch of files.map((f) => bundled[f] ?? "").join("\0")) h = Math.imul(h ^ (ch.codePointAt(0) ?? 0), 16777619);
+  return String(h >>> 0);
+}
+
+/* ---------------- browser storage ---------------- */
+
+function read(key: string): unknown {
+  try {
+    return JSON.parse(localStorage.getItem(key) ?? "null");
+  } catch {
+    return null;
+  }
+}
+
+function load(show: string): SavedEpisode[] {
+  const rows = read(storageKey(show));
+  if (!Array.isArray(rows)) return [];
+  return rows.filter(
+    (r: unknown): r is SavedEpisode =>
+      isObject(r) && typeof r.slug === "string" && typeof r.title === "string" && typeof r.script === "string",
+  );
+}
+
+function store(show: string, rows: SavedEpisode[]): void {
+  localStorage.setItem(storageKey(show), JSON.stringify(rows));
+}
+
+interface SyncedShow { id: string; manifest: string; files: Files; base: string }
+
+/**
+ * Shows pulled by the last sync. One whose local files have changed since
+ * (a git pull, or an edit) is dropped, so stale copies never hide newer files.
+ */
+function loadSynced(): SyncedShow[] {
+  const rows = read(SYNCED_KEY);
+  if (!Array.isArray(rows)) return [];
+  return rows.filter(
+    (r: unknown): r is SyncedShow =>
+      isObject(r) && typeof r.id === "string" && typeof r.manifest === "string" && isObject(r.files) &&
+      r.base === fingerprint(r.manifest),
+  );
+}
+
+/* ---------------- api ---------------- */
+
 export const api = {
-  async listEpisodes(_args?: Record<string, never>): Promise<{ episodes: SavedEpisode[] }> {
-    return { episodes: load() };
+  /** Every playable show. One broken show is reported in `problems` and does not hide the rest. */
+  async listShows(_args?: Record<string, never>): Promise<{ shows: LoadedShow[]; problems: string[] }> {
+    const problems: string[] = [];
+    let index: { id: string; manifest: string }[] = [];
+    try {
+      index = readIndex(bundled["shows.json"] ?? "");
+    } catch (e) {
+      problems.push(e instanceof Error ? e.message : String(e));
+    }
+    const synced = loadSynced();
+    const entries = [...index, ...synced.filter((s) => !index.some((i) => i.id === s.id))];
+    const shows: LoadedShow[] = [];
+    for (const { id, manifest } of entries) {
+      try {
+        const pulled = synced.find((s) => s.id === id);
+        const { loaded, warnings } = buildShow(id, pulled?.manifest ?? manifest, pulled?.files ?? bundled);
+        shows.push(loaded);
+        problems.push(...warnings.map((w) => `《${loaded.show.series}》的设定：${w}`));
+      } catch (e) {
+        problems.push(`${id} 没加载：${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return { shows, problems };
   },
 
-  async saveEpisode(args: { slug: string; title: string; script: string }): Promise<{ episode: SavedEpisode }> {
+  async listEpisodes(args: { show: string }): Promise<{ episodes: SavedEpisode[] }> {
+    return { episodes: load(args.show) };
+  },
+
+  async saveEpisode(args: { show: string; slug: string; title: string; script: string }): Promise<{ episode: SavedEpisode }> {
     const title = args.title.trim();
     if (!title) throw new Error("标题不能为空");
     if (title.length > 60) throw new Error("标题太长了，最多 60 字");
-    if (args.script.length > 60000) throw new Error("剧本太长了，最多 60000 字");
+    if (args.script.length > MAX_SCRIPT) throw new Error(`剧本太长了，最多 ${MAX_SCRIPT} 字`);
     const row: SavedEpisode = {
       slug: args.slug,
       title,
       script: args.script,
       updated_at: new Date().toISOString(),
     };
-    const rows = load();
+    const rows = load(args.show);
     const i = rows.findIndex((r) => r.slug === args.slug);
     if (i >= 0) rows[i] = row;
     else rows.push(row);
-    store(rows);
+    store(args.show, rows);
     return { episode: row };
   },
 
-  async deleteEpisode(args: { slug: string }): Promise<{ ok: boolean }> {
-    store(load().filter((r) => r.slug !== args.slug));
+  async deleteEpisode(args: { show: string; slug: string }): Promise<{ ok: boolean }> {
+    store(args.show, load(args.show).filter((r) => r.slug !== args.slug));
     return { ok: true };
   },
 
-  async syncFromGithub(_args?: Record<string, never>): Promise<{ episodes: { slug: string; title: string; script: string }[] }> {
-    const fetchText = async (path: string): Promise<string | null> => {
+  /** Pulls every show from the repo. Nothing is stored unless all of them arrive intact. */
+  async syncFromGithub(_args?: Record<string, never>): Promise<{ shows: LoadedShow[] }> {
+    const fetchText = async (path: string): Promise<string> => {
+      let res: Response;
       try {
-        const res = await fetch(`${REPO_RAW}/${path}`, { cache: "no-store" });
-        return res.ok ? await res.text() : null;
+        res = await fetch(`${REPO_RAW}/${path.split("/").map(encodeURIComponent).join("/")}`, { cache: "no-store" });
       } catch {
-        return null;
+        throw new Error(`没拉到 ${path}，检查网络后再试。原来的剧本没动。`);
       }
+      if (!res.ok) throw new Error(`没拉到 ${path}（${res.status}），同步已取消，原来的剧本没动。`);
+      return res.text();
     };
-    const manifestText = await fetchText("episodes.json");
-    if (manifestText === null) {
-      throw new Error("没拉到 GitHub 仓库的 episodes.json，检查网络后再试。");
-    }
-    let manifest: { episodes?: { slug: string; title: string; file: string }[] };
-    try {
-      manifest = JSON.parse(manifestText) as typeof manifest;
-    } catch {
-      throw new Error("GitHub 仓库的 episodes.json 格式不对，先检查它再同步。");
-    }
-    const list = manifest.episodes ?? [];
-    if (list.length === 0) throw new Error("episodes.json 里没有剧集，同步已取消。");
+    const index = readIndex(await fetchText("shows.json"));
+    if (index.length === 0) throw new Error("shows.json 里没有剧，同步已取消。");
 
-    const texts = await Promise.all(list.map((ep) => fetchText(ep.file)));
-    const pulled: { slug: string; title: string; script: string }[] = [];
-    list.forEach((ep, i) => {
-      const text = texts[i];
-      if (text === null || text === undefined) {
-        throw new Error(`没拉到 ${ep.file}，同步已取消，原来的剧本没动。`);
-      }
-      const script = text.replace(/\n$/, "");
-      if (script.length > 60000) throw new Error(`${ep.file} 太长了，同步已取消。`);
-      pulled.push({ slug: ep.slug, title: ep.title, script });
-    });
+    const pulled = await Promise.all(index.map(async ({ id, manifest }) => {
+      const files: Files = { [manifest]: await fetchText(manifest) };
+      const { show } = readShow(id, parseJson(manifest, files[manifest] ?? ""));
+      const paths = show.episodes.map((ep) => dirOf(manifest) + ep.file);
+      const texts = await Promise.all(paths.map(fetchText));
+      paths.forEach((path, i) => { files[path] = texts[i] ?? ""; });
+      return { loaded: buildShow(id, manifest, files).loaded, synced: { id, manifest, files, base: fingerprint(manifest) } };
+    }));
 
-    const rows = load();
-    const now = new Date().toISOString();
-    for (const ep of pulled) {
-      const row: SavedEpisode = { ...ep, updated_at: now };
-      const i = rows.findIndex((r) => r.slug === ep.slug);
-      if (i >= 0) rows[i] = row;
-      else rows.push(row);
+    localStorage.setItem(SYNCED_KEY, JSON.stringify(pulled.map((p) => p.synced)));
+    for (const { loaded } of pulled) {
+      const slugs = new Set(loaded.episodes.map((e) => e.slug));
+      store(loaded.show.id, load(loaded.show.id).filter((r) => !slugs.has(r.slug)));
     }
-    store(rows);
-    return { episodes: pulled };
+    return { shows: pulled.map((p) => p.loaded) };
   },
 };

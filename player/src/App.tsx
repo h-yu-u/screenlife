@@ -1,10 +1,12 @@
 // 仿 2000 桌面播放器（独立版）：与 Muse 里的「仿 2000 桌面」Space 是同一套界面。
 // 区别只在数据层——这里保存的剧集存在浏览器 localStorage，同步按钮直接拉
 // GitHub 仓库 h-yu-u/screenlife；Space 版则走它自己的服务端存储。
+// 这个文件不写任何一部剧的人名、软件名和剧情，那些都来自剧集清单（见 show.ts）。
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { api } from "./api";
+import { api, type LoadedShow } from "./api";
 import { useMutation, useQuery, useQueryClient } from "./query";
-import { BUILTIN_EPISODES, DSL_HELP, estimateSecs, parseScript, type AvatarLook, type Step, type WinId } from "./script";
+import { dslHelp, estimateSecs, inShowWords, parseScript, type AvatarLook, type Step, type WinId } from "./script";
+import type { World } from "./show";
 import { playNamed, setFan, setFanPaused, setMuted, sfx, unlockAudio } from "./sound";
 
 // 输入上限，与保存校验保持一致（标题 60 字、剧本 60000 字）。
@@ -63,10 +65,16 @@ interface StageState {
   cursor: CursorState;
 }
 
-const idleStage = (): StageState => ({
+const clockTimeOf = (clock: string): string => clock.split(" ").pop() ?? clock;
+
+const hasGreeting = (world: World): boolean => world.apps.claude.visible && world.apps.claude.greeting !== "";
+
+const idleStage = (world: World): StageState => ({
   phase: "desktop",
-  open: ["claude"],
-  claudeMsgs: [{ id: 0, from: "Claude", text: "你好，我是 Claude。请问，现在是哪一年？", mine: false, at: "21:47" }],
+  open: hasGreeting(world) ? ["claude"] : [],
+  claudeMsgs: hasGreeting(world)
+    ? [{ id: 0, from: world.apps.claude.speaker, text: world.apps.claude.greeting, mine: false, at: clockTimeOf(world.clock) }]
+    : [],
   oicqMsgs: [],
   oicqPeer: "",
   oicqOffline: [],
@@ -79,23 +87,22 @@ const idleStage = (): StageState => ({
   draft: "",
   draftTarget: null,
   thinking: false,
-  clock: "2000-09-03 21:47",
+  clock: world.clock,
   work: null,
   camera: null,
   card: null,
   cursor: { visible: false, target: null, mode: "move", seq: 0, pressed: false, actionSeq: 0 },
 });
 
-const blankStage = (): StageState => ({ ...idleStage(), open: [], claudeMsgs: [] });
+const blankStage = (world: World): StageState => ({ ...idleStage(world), open: [], claudeMsgs: [] });
 
-const clockTimeOf = (clock: string): string => clock.split(" ").pop() ?? clock;
 
 /**
  * Stage state lives outside React state so that a typed character re-renders
  * only the stage, not the whole page with the script editor.
  */
-function createStageStore() {
-  let state = idleStage();
+function createStageStore(world: World) {
+  let state = idleStage(world);
   const listeners = new Set<() => void>();
   return {
     get: () => state,
@@ -113,16 +120,15 @@ function createStageStore() {
 }
 type StageStore = ReturnType<typeof createStageStore>;
 
-const WIN_TITLES: Record<string, string> = {
-  claude: "Claude.exe",
-  oicq: "OICQ",
-  notepad: "未命名 - 记事本",
-  bbs: "校园 BBS - Microsoft Internet Explorer",
-  browser: "网易 - Microsoft Internet Explorer",
-  work: "我的作品 - Microsoft Internet Explorer",
-  computer: "我的电脑",
-  recycle: "回收站",
-};
+function winTitleOf(win: string, { apps }: World): string {
+  switch (win) {
+    case "claude": case "oicq": case "notepad": case "bbs": case "browser": return apps[win].title;
+    case "work": return "我的作品 - Microsoft Internet Explorer";
+    case "computer": return "我的电脑";
+    case "recycle": return "回收站";
+    default: return win;
+  }
+}
 
 /* ---------------- pixel-ish icons (inline SVG) ---------------- */
 
@@ -249,6 +255,7 @@ function defaultPos(win: string, aspect: Aspect): { left: number; top: number; w
 }
 
 interface DesktopProps {
+  world: World;
   stage: StageState;
   aspect: Aspect;
   showCaption: boolean;
@@ -257,7 +264,7 @@ interface DesktopProps {
   onCloseWindow?: (win: string) => void;
 }
 
-function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: DesktopProps) {
+function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWindow }: DesktopProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const [selectedIcon, setSelectedIcon] = useState<string | null>(null);
   const [startOpen, setStartOpen] = useState(false);
@@ -273,10 +280,10 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
   const lastActionSeqRef = useRef(stage.cursor.actionSeq);
 
   const winTitle = useCallback((win: string): string => {
-    if (win === "oicq") return stage.oicqPeer ? `OICQ - ${stage.oicqPeer}` : "OICQ";
+    if (win === "oicq") return stage.oicqPeer ? `${world.apps.oicq.title} - ${stage.oicqPeer}` : world.apps.oicq.title;
     if (win === "work" && stage.work) return `${stage.work.title} - Microsoft Internet Explorer`;
-    return WIN_TITLES[win] ?? win;
-  }, [stage.oicqPeer, stage.work]);
+    return winTitleOf(win, world);
+  }, [stage.oicqPeer, stage.work, world]);
 
   // Interactive work window: hand keyboard focus to the embedded page so a
   // game can be played straight away when the script is waiting on it.
@@ -454,11 +461,10 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
   if (stage.phase === "booting") {
     return withCaption(
       <div key="booting" className="win98 flex h-full w-full flex-col bg-black p-5 text-[13px] leading-relaxed text-[#c0c0c0]">
-        <p>Award Modular BIOS v4.51PG, An Energy Star Ally</p>
-        <p>Pentium III 600MHz&nbsp;&nbsp;Memory Test : 65536K OK</p>
-        <p className="mt-4">Detecting IDE Primary Master ... ST320410A</p>
-        <p>Detecting IDE Primary Slave ... None</p>
-        <p className="mt-6 text-white">Starting Windows 98...</p>
+        {world.os.boot.map((line, i) => (
+          line ? <p key={i} className="whitespace-pre-wrap">{line}</p> : <div key={i} className="h-4 shrink-0" />
+        ))}
+        <p className="mt-6 text-white">{world.os.starting}</p>
         <p className="win98-caret mt-1 text-white">▌</p>
       </div>,
     );
@@ -482,11 +488,9 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
   const icons: { id: string; label: string }[] = [
     { id: "computer", label: "我的电脑" },
     { id: "recycle", label: "回收站" },
-    { id: "claude", label: "Claude.exe" },
-    { id: "oicq", label: "OICQ" },
-    { id: "browser", label: "Internet Explorer" },
-    { id: "bbs", label: "校园 BBS" },
-    { id: "notepad", label: "记事本" },
+    ...(["claude", "oicq", "browser", "bbs", "notepad"] as const)
+      .filter((id) => world.apps[id].visible)
+      .map((id) => ({ id, label: world.apps[id].label })),
   ];
 
   const windowBody = (win: string): ReactNode => {
@@ -495,16 +499,16 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
         <div className="flex h-full flex-col">
           <div ref={(el) => { scrollRefs.current.claude = el; }} className="win98-bevel-in m-1 flex-1 overflow-y-auto p-2 text-[13px] leading-relaxed text-black">
             {stage.claudeMsgs.map((m) => (
-              <MsgRow key={m.id} msg={m} name={m.mine ? "林小宇" : "Claude"} peerColor="text-[#000080]" />
+              <MsgRow key={m.id} msg={m} name={m.from} peerColor="text-[#000080]" />
             ))}
-            {stage.thinking && <div className="text-[#808080]">Claude 正在思考<span className="win98-caret">…</span></div>}
+            {stage.thinking && <div className="text-[#808080]">{world.apps.claude.speaker} 正在思考<span className="win98-caret">…</span></div>}
           </div>
           <div className="win98-bevel-in mx-1 mb-1 flex min-h-9 items-center px-2 text-[13px] text-black">
             <span className="break-words">{stage.draftTarget === "claude" ? stage.draft : ""}</span>
             <span className="win98-caret">▌</span>
           </div>
           <div className="flex items-center justify-between px-1 pb-1 text-[11px] text-black">
-            <span>奔腾III · 64MB 内存 · 离线运行</span>
+            <span>{world.apps.claude.status}</span>
             <span className="win98-btn px-3 py-0.5" data-cursor="send-claude">发送</span>
           </div>
         </div>
@@ -525,7 +529,7 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
                 )}
               </span>
             )}
-            <span className="ml-auto text-[#808080]">OICQ 2000</span>
+            <span className="ml-auto text-[#808080]">{world.apps.oicq.version}</span>
           </div>
           <div ref={(el) => { scrollRefs.current.oicq = el; }} className="win98-bevel-in m-1 flex-1 overflow-y-auto bg-[#ffffe1] p-2 text-[13px] leading-relaxed text-black">
             {chat.map((m) => (
@@ -560,13 +564,13 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
           <div className="px-2 py-0.5 text-[12px] text-black">文件(F)&nbsp;&nbsp;编辑(E)&nbsp;&nbsp;查看(V)&nbsp;&nbsp;收藏(A)&nbsp;&nbsp;工具(T)</div>
           <div className="flex items-center gap-1 px-1 pb-1 text-[12px] text-black">
             <span>地址(D)：</span>
-            <span className="win98-bevel-in flex-1 truncate px-2 py-0.5">{isBbs ? "http://bbs.university.edu.cn" : "http://www.163.com"}</span>
+            <span className="win98-bevel-in flex-1 truncate px-2 py-0.5">{world.apps[win].url}</span>
           </div>
           <div ref={isBbs ? (el) => { scrollRefs.current.bbs = el; } : undefined} className="win98-bevel-in m-1 flex-1 overflow-y-auto bg-white p-3 text-[13px] leading-relaxed text-black">
             {isBbs ? (
               <>
-                <p className="mb-2 border-b-2 border-[#c00] pb-1 text-center text-base font-bold text-[#c00]">★ 校园 BBS ★</p>
-                {stage.posts.length === 0 && <p className="text-[#808080]">版面冷清，还没有新帖子。</p>}
+                <p className="mb-2 border-b-2 border-[#c00] pb-1 text-center text-base font-bold text-[#c00]">{world.apps.bbs.heading}</p>
+                {stage.posts.length === 0 && <p className="text-[#808080]">{world.apps.bbs.empty}</p>}
                 {stage.posts.map((p) => (
                   <div key={p.id} className="stage-item-in mb-3 border-b border-dashed border-[#c0c0c0] pb-2">
                     <p className={`font-bold ${p.mine ? "text-[#008000]" : "text-[#000080]"}`}>{p.title}</p>
@@ -576,13 +580,10 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
               </>
             ) : (
               <>
-                <p className="mb-2 text-center text-lg font-bold text-[#c00]">网 易 · 163.com</p>
-                <p className="text-center text-[#666]">中文上网第一站</p>
+                <p className="mb-2 text-center text-lg font-bold text-[#c00]">{world.apps.browser.heading}</p>
+                <p className="text-center text-[#666]">{world.apps.browser.tagline}</p>
                 <div className="mx-auto mt-4 max-w-xs space-y-1.5 text-[#000080] underline">
-                  <p>· 新闻中心：互联网泡沫破裂，纳斯达克大跌</p>
-                  <p>· 免费邮箱：注册 163 邮箱送 25MB 空间</p>
-                  <p>· 个人主页：免费申请，建你自己的网站</p>
-                  <p>· 聊天室：今晚 8 点，校友专场</p>
+                  {world.apps.browser.links.map((link) => <p key={link}>· {link}</p>)}
                 </div>
               </>
             )}
@@ -681,7 +682,7 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
     return (
       <div className="win98-bevel-in m-1 flex-1 overflow-y-auto p-3 text-[13px] text-black">
         <p>回收站是空的。</p>
-        <p className="mt-2 text-[#808080]">（有些东西删了，就再也找不回来了。）</p>
+        {world.recycleNote && <p className="mt-2 text-[#808080]">{world.recycleNote}</p>}
       </div>
     );
   };
@@ -769,13 +770,13 @@ function Desktop({ stage, aspect, showCaption, speed, onStage, onCloseWindow }: 
       {startOpen && (
         <div className="win98-bevel-out absolute bottom-9 left-0 z-50 flex w-52 text-[13px] text-black" onPointerDown={(e) => e.stopPropagation()}>
           <div className="flex w-6 items-end justify-center bg-gradient-to-t from-[#000080] to-[#1084d0] pb-2">
-            <span className="rotate-180 text-[13px] font-bold tracking-widest text-white" style={{ writingMode: "vertical-rl" }}>Windows 98</span>
+            <span className="rotate-180 text-[13px] font-bold tracking-widest text-white" style={{ writingMode: "vertical-rl" }}>{world.os.name}</span>
           </div>
           <div className="flex-1 py-1">
-            {(["claude", "oicq", "bbs", "browser", "work", "notepad"] as WinId[]).map((win) => (
+            {(["claude", "oicq", "bbs", "browser", "work", "notepad"] as const).filter((win) => win === "work" || world.apps[win].visible).map((win) => (
               <button key={win} type="button" className="flex w-full items-center gap-2 px-2 py-1.5 text-left hover:bg-[#000080] hover:text-white" style={{ minHeight: 0 }}
                 onClick={() => { openWin(win); setStartOpen(false); }}>
-                <Icon kind={win === "work" ? "browser" : win} size={20} />{WIN_TITLES[win]}
+                <Icon kind={win === "work" ? "browser" : win} size={20} />{winTitleOf(win, world)}
               </button>
             ))}
             <div className="mx-1 my-1 border-t border-[#808080] border-b border-white" />
@@ -912,14 +913,53 @@ const SNIPPETS: { label: string; text: string }[] = [
   { label: "拨号音", text: "音效 拨号" },
 ];
 
+const SHOW_KEY = "screenlife-player-show";
+
+/** Picks the show; the player below is remounted for each one, so nothing leaks between shows. */
 export function App() {
+  const shows = useQuery({ queryKey: ["shows"], queryFn: () => api.listShows({}) });
+  const [showId, setShowId] = useState(() => localStorage.getItem(SHOW_KEY) ?? "");
+
+  if (!shows.data) {
+    return shows.isError ? <p className="p-4 text-sm">剧集清单没加载出来，刷新页面再试。</p> : null;
+  }
+  const { shows: list, problems } = shows.data;
+  const current = list.find((s) => s.show.id === showId) ?? list[0];
+  if (!current) {
+    return <div className="p-4 text-sm">{["没有可以播放的剧。", ...problems].map((p) => <p key={p}>{p}</p>)}</div>;
+  }
+  const picker = (
+    <>
+      {list.length > 1 && (
+        <label className="mb-3 flex items-center gap-2 text-sm font-bold">
+          选剧
+          <select
+            value={current.show.id}
+            onChange={(e) => { localStorage.setItem(SHOW_KEY, e.target.value); setShowId(e.target.value); }}
+            className="min-w-0 flex-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 font-normal"
+          >
+            {list.map(({ show }) => <option key={show.id} value={show.id}>{show.series}</option>)}
+          </select>
+        </label>
+      )}
+      {problems.map((p) => <p key={p} className="mb-2 text-sm text-[#c0392b]" role="alert">{p}</p>)}
+    </>
+  );
+  return <Player key={current.show.id} loaded={current} picker={picker} />;
+}
+
+function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
+  const { show, episodes: builtins } = loaded;
+  const { world } = show;
+  const { apps } = world;
   const queryClient = useQueryClient();
-  const saved = useQuery({ queryKey: ["episodes"], queryFn: () => api.listEpisodes({}) });
+  const episodesKey = ["episodes", show.id];
+  const saved = useQuery({ queryKey: episodesKey, queryFn: () => api.listEpisodes({ show: show.id }) });
 
   const episodes = useMemo<Episode[]>(() => {
     const rows = saved.data?.episodes ?? [];
     const bySlug = new Map(rows.map((r) => [r.slug, r]));
-    const list: Episode[] = BUILTIN_EPISODES.map((b) => {
+    const list: Episode[] = builtins.map((b) => {
       const override = bySlug.get(b.slug);
       // A saved copy identical to the built-in (e.g. just synced from
       // GitHub before any repo edit) is not an edit.
@@ -929,16 +969,16 @@ export function App() {
         : { slug: b.slug, title: b.title, script: b.script, source: "builtin" as const };
     });
     for (const row of rows) {
-      if (!BUILTIN_EPISODES.some((b) => b.slug === row.slug)) {
+      if (!builtins.some((b) => b.slug === row.slug)) {
         list.push({ slug: row.slug, title: row.title, script: row.script, source: "user" });
       }
     }
     return list;
-  }, [saved.data]);
+  }, [builtins, saved.data]);
 
-  const [selectedSlug, setSelectedSlug] = useState("ep1");
-  const [draftTitle, setDraftTitle] = useState(BUILTIN_EPISODES[0]?.title ?? "");
-  const [draftScript, setDraftScript] = useState(BUILTIN_EPISODES[0]?.script ?? "");
+  const [selectedSlug, setSelectedSlug] = useState(builtins[0]?.slug ?? "");
+  const [draftTitle, setDraftTitle] = useState(builtins[0]?.title ?? "");
+  const [draftScript, setDraftScript] = useState(builtins[0]?.script ?? "");
   const [notice, setNotice] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmSync, setConfirmSync] = useState(false);
@@ -946,7 +986,7 @@ export function App() {
 
   const selected = episodes.find((e) => e.slug === selectedSlug) ?? episodes[0];
   const dirty = selected ? draftTitle !== selected.title || draftScript !== selected.script : false;
-  const parsed = useMemo(() => parseScript(draftScript), [draftScript]);
+  const parsed = useMemo(() => parseScript(draftScript, apps), [apps, draftScript]);
 
   const selectEpisode = (ep: Episode) => {
     stopPlayback();
@@ -959,10 +999,10 @@ export function App() {
   };
 
   const save = useMutation({
-    mutationFn: () => api.saveEpisode({ slug: selectedSlug, title: draftTitle.trim(), script: draftScript }),
+    mutationFn: () => api.saveEpisode({ show: show.id, slug: selectedSlug, title: draftTitle.trim(), script: draftScript }),
     onSuccess: () => {
       setNotice("已保存。下次打开还在。");
-      void queryClient.invalidateQueries({ queryKey: ["episodes"] });
+      void queryClient.invalidateQueries({ queryKey: episodesKey });
     },
     onError: (e) => setNotice(`保存失败：${e instanceof Error ? e.message : "请重试"}`),
   });
@@ -970,39 +1010,40 @@ export function App() {
   const createEpisode = useMutation({
     mutationFn: async (input: { title: string; script: string }) => {
       const slug = `user-${Date.now().toString(36)}`;
-      await api.saveEpisode({ slug, title: input.title, script: input.script });
+      await api.saveEpisode({ show: show.id, slug, title: input.title, script: input.script });
       return slug;
     },
     onSuccess: async (slug) => {
-      await queryClient.invalidateQueries({ queryKey: ["episodes"] });
+      await queryClient.invalidateQueries({ queryKey: episodesKey });
       setSelectedSlug(slug);
       setNotice("新的一集已建好，改完记得保存。");
     },
     onError: (e) => setNotice(`新建失败：${e instanceof Error ? e.message : "请重试"}`),
   });
 
-  // When a freshly created episode arrives from the server, load it into the editor.
-  const loadedSlugRef = useRef("ep1");
+  // Load an episode into the editor once its saved copy is known: on first
+  // load, and when a freshly created one arrives.
+  const loadedSlugRef = useRef("");
   useEffect(() => {
-    if (selected && loadedSlugRef.current !== selected.slug) {
+    if (saved.data && selected && loadedSlugRef.current !== selected.slug) {
       loadedSlugRef.current = selected.slug;
       setDraftTitle(selected.title);
       setDraftScript(selected.script);
     }
-  }, [selected]);
+  }, [saved.data, selected]);
 
   const remove = useMutation({
-    mutationFn: () => api.deleteEpisode({ slug: selectedSlug }),
+    mutationFn: () => api.deleteEpisode({ show: show.id, slug: selectedSlug }),
     onSuccess: async () => {
       setConfirmDelete(false);
-      await queryClient.invalidateQueries({ queryKey: ["episodes"] });
-      const builtin = BUILTIN_EPISODES.find((b) => b.slug === selectedSlug);
+      await queryClient.invalidateQueries({ queryKey: episodesKey });
+      const builtin = builtins.find((b) => b.slug === selectedSlug);
       if (builtin) {
         setDraftTitle(builtin.title);
         setDraftScript(builtin.script);
         setNotice("已恢复成内置版本。");
       } else {
-        const first = BUILTIN_EPISODES[0];
+        const first = builtins[0];
         if (first) {
           loadedSlugRef.current = first.slug;
           setSelectedSlug(first.slug);
@@ -1020,13 +1061,14 @@ export function App() {
     mutationFn: () => api.syncFromGithub({}),
     onSuccess: async (data) => {
       setConfirmSync(false);
-      await queryClient.invalidateQueries({ queryKey: ["episodes"] });
-      const current = data.episodes.find((e) => e.slug === selectedSlug);
+      await queryClient.invalidateQueries({ queryKey: ["shows"] });
+      await queryClient.invalidateQueries({ queryKey: episodesKey });
+      const current = data.shows.find((s) => s.show.id === show.id)?.episodes.find((e) => e.slug === selectedSlug);
       if (current) {
         setDraftTitle(current.title);
         setDraftScript(current.script);
       }
-      setGithubNotice(`已从 GitHub 同步 ${data.episodes.length} 集，仓库里是最新版。`);
+      setGithubNotice(`已从 GitHub 同步 ${data.shows.length} 部剧，共 ${data.shows.reduce((n, s) => n + s.episodes.length, 0)} 集。`);
     },
     onError: (e) => {
       setConfirmSync(false);
@@ -1034,10 +1076,12 @@ export function App() {
     },
   });
 
-  // Repo file name for an episode: ep1 -> scripts/ep01.txt, others slug.txt.
-  const repoFileName = (slug: string) => {
-    const m = slug.match(/^ep(\d+)$/);
-    return m ? `ep${(m[1] ?? "").padStart(2, "0")}.txt` : `${slug}.txt`;
+  /** Where this episode lives in the repo; a new one goes next to the others. */
+  const repoPath = (slug: string): string => {
+    const known = show.episodes.find((e) => e.slug === slug);
+    if (known) return loaded.dir + known.file;
+    const beside = show.episodes[0]?.file.replace(/[^/]*$/, "") ?? "";
+    return `${loaded.dir}${beside}${slug}.txt`;
   };
 
   const exportEpisode = () => {
@@ -1045,10 +1089,10 @@ export function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = repoFileName(selectedSlug);
+    a.download = repoPath(selectedSlug).split("/").pop() ?? "episode.txt";
     a.click();
     URL.revokeObjectURL(url);
-    setGithubNotice(`已导出 ${repoFileName(selectedSlug)}，覆盖到仓库 scripts/ 里提交即可。`);
+    setGithubNotice(`已导出，放到仓库的 ${repoPath(selectedSlug)} 提交即可。`);
   };
 
   const importEpisode = async (file: File) => {
@@ -1062,7 +1106,7 @@ export function App() {
   };
 
   /* ----- player ----- */
-  const [stageStore] = useState(createStageStore);
+  const [stageStore] = useState(() => createStageStore(world));
   const setStage = stageStore.set;
   const [stageKey, setStageKey] = useState(0);
   const [aspect, setAspect] = useState<Aspect>("9:16");
@@ -1090,12 +1134,12 @@ export function App() {
   const overrunRef = useRef(0);
 
   const resetStage = useCallback(() => {
-    setStage(idleStage());
+    setStage(idleStage(world));
     setStageKey((k) => k + 1);
     setProgress(null);
     setFinished(false);
     sessionRef.current = null;
-  }, []);
+  }, [setStage, world]);
 
   /** Script-time sleep: honours pause and speed; false once the run is stale. */
   const sleep = useCallback(async (ms: number, run: number): Promise<number | false> => {
@@ -1197,7 +1241,7 @@ export function App() {
         setStage((s) => ({ ...s, thinking: true }));
         if (!(await wait(700, run))) return false;
         const id = msgIdRef.current++;
-        setStage((s) => ({ ...s, thinking: false, claudeMsgs: [...s.claudeMsgs, { id, from: "Claude", text: "", mine: false, at: clockTimeOf(s.clock) }] }));
+        setStage((s) => ({ ...s, thinking: false, claudeMsgs: [...s.claudeMsgs, { id, from: apps.claude.speaker, text: "", mine: false, at: clockTimeOf(s.clock) }] }));
         // Array.from keeps emoji whole while typing.
         const chars = Array.from(step.text);
         for (let i = 1; i <= chars.length; i++) {
@@ -1228,9 +1272,9 @@ export function App() {
           ...s,
           draft: "",
           draftTarget: null,
-          claudeMsgs: target === "claude" ? [...s.claudeMsgs, { id, from: "林小宇", text: step.text, mine: true, at: clockTimeOf(s.clock) }] : s.claudeMsgs,
-          oicqMsgs: target === "oicq" ? [...s.oicqMsgs, { id, from: "林小宇", text: step.text, mine: true, at: clockTimeOf(s.clock), peer: s.oicqPeer }] : s.oicqMsgs,
-          posts: target === "bbs" ? [...s.posts, { id, title: "林小宇 回复：", body: step.text, mine: true }] : s.posts,
+          claudeMsgs: target === "claude" ? [...s.claudeMsgs, { id, from: world.hero, text: step.text, mine: true, at: clockTimeOf(s.clock) }] : s.claudeMsgs,
+          oicqMsgs: target === "oicq" ? [...s.oicqMsgs, { id, from: world.hero, text: step.text, mine: true, at: clockTimeOf(s.clock), peer: s.oicqPeer }] : s.oicqMsgs,
+          posts: target === "bbs" ? [...s.posts, { id, title: `${world.hero} 回复：`, body: step.text, mine: true }] : s.posts,
         }));
         return wait(500, run);
       }
@@ -1382,19 +1426,19 @@ export function App() {
       case "end":
         return wait(400, run);
     }
-  }, [ensureOpen, retireCaption, setStage, stageStore, wait]);
+  }, [apps, ensureOpen, retireCaption, setStage, stageStore, wait, world]);
 
   const startSession = useCallback(() => {
     setFan("off");
-    const { steps } = parseScript(draftScript);
+    const { steps } = parseScript(draftScript, apps);
     sessionRef.current = { steps, idx: 0 };
     overrunRef.current = 0;
-    setStage(blankStage());
+    setStage(blankStage(world));
     setStageKey((k) => k + 1);
     setFinished(false);
     setProgress({ idx: 0, total: steps.length });
     return steps;
-  }, [draftScript, setStage]);
+  }, [apps, draftScript, setStage, world]);
 
   const play = useCallback(async () => {
     unlockAudio();
@@ -1454,6 +1498,14 @@ export function App() {
     pausedRef.current = false;
     setFanPaused(false);
   }
+
+  // Switching to another show unmounts this player mid-scene.
+  useEffect(() => () => {
+    runRef.current++;
+    setFan("off");
+    setFanPaused(false);
+    setMuted(false);
+  }, []);
 
   const togglePause = () => {
     pausedRef.current = !pausedRef.current;
@@ -1525,6 +1577,7 @@ export function App() {
     >
       <Stage
         key={stageKey}
+        world={world}
         store={stageStore}
         aspect={aspect}
         showCaption={showCaption}
@@ -1644,10 +1697,10 @@ export function App() {
                 用手机录屏或 OBS 录这个窗口即可。桌面图标可以双击打开，窗口能拖动，开始菜单和关机都是真的。
               </p>
               <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-                镜头与鼠标：<code className="text-[var(--text)]">镜头 OICQ</code> 推近到窗口（字变大，关键台词用），
+                镜头与鼠标：<code className="text-[var(--text)]">{inShowWords("镜头 OICQ", apps)}</code> 推近到窗口（字变大，关键台词用），
                 <code className="text-[var(--text)]">镜头 全景</code> 拉回；<code className="text-[var(--text)]">黑屏卡 15:06</code> 是黑屏大字转场；
-                <code className="text-[var(--text)]">鼠标双击 OICQ</code>、<code className="text-[var(--text)]">鼠标点击 开始</code> 让假鼠标滑过去真的点，
-                <code className="text-[var(--text)]">鼠标隐藏</code> 收起来。第 1、7、8 集里已经埋了示范。
+                <code className="text-[var(--text)]">{inShowWords("鼠标双击 OICQ", apps)}</code>、<code className="text-[var(--text)]">鼠标点击 开始</code> 让假鼠标滑过去真的点，
+                <code className="text-[var(--text)]">鼠标隐藏</code> 收起来。
               </p>
               <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
                 展示本地作品：剧本里写 <code className="text-[var(--text)]">打开网页 http://127.0.0.1:5173/ 标题=我的作品 等待点击</code>，
@@ -1661,8 +1714,9 @@ export function App() {
 
           {/* episodes + editor */}
           <section aria-label="剧集与剧本编辑" className="min-w-0">
-            <h2 className="text-base font-bold">剧集 · 《重生之我带 Claude 回 2000》<span className="ml-2 text-sm font-normal text-[var(--dim)]">每集约 3 分钟</span></h2>
-            {saved.isError && <p className="mt-1 text-sm text-[#c0392b]">保存的剧集没加载出来，先用内置的 8 集。</p>}
+            {picker}
+            <h2 className="text-base font-bold">剧集 · 《{show.series}》</h2>
+            {saved.isError && <p className="mt-1 text-sm text-[#c0392b]">保存的剧集没加载出来，先用内置的 {builtins.length} 集。</p>}
             <div className="mt-2 flex flex-wrap gap-1.5">
               {episodes.map((ep) => (
                 <button
@@ -1684,7 +1738,7 @@ export function App() {
                 disabled={createEpisode.isPending}
                 onClick={() => createEpisode.mutate({
                   title: `第${episodes.length + 1}集 · 未命名`,
-                  script: "# 新的一集，改完点保存\n时间 2001-09-01 21:00\n旁白：新学期开始了。\n打开 克劳德\n我：新学期，咱们干票大的\n克劳德：好。先说计划。\n等待 1\n结束",
+                  script: inShowWords(`# 新的一集，改完点保存\n时间 ${world.clock}\n旁白：故事从这里开始。\nOICQ 朋友：在吗？\n发送：在，怎么了\n等待 1\n结束`, apps),
                 })}
                 className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm disabled:opacity-40"
               >
@@ -1713,8 +1767,8 @@ export function App() {
                 </a>
               </p>
               <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-                剧本以仓库为准：每集一个文件放在 <code className="text-[var(--text)]">scripts/</code>，
-                清单在 <code className="text-[var(--text)]">episodes.json</code>。在仓库改完提交，点同步拉最新版；
+                剧本以仓库为准：所有剧列在 <code className="text-[var(--text)]">shows.json</code>，
+                这部剧的清单和设定在 <code className="text-[var(--text)]">{loaded.manifest}</code>。在仓库改完提交，点同步拉最新版；
                 在这里改的，导出文件覆盖回仓库提交。播放器界面源码也在仓库的 <code className="text-[var(--text)]">player/</code>，
                 本机 <code className="text-[var(--text)]">npm run dev</code> 打开 127.0.0.1:2000 就能跑同一套界面。
               </p>
@@ -1727,7 +1781,7 @@ export function App() {
                       onClick={() => syncGithub.mutate()}
                       className="rounded-lg bg-[var(--accent)] px-3 py-2 text-sm font-bold text-[var(--on-accent)] disabled:opacity-40"
                     >
-                      {syncGithub.isPending ? "同步中…" : "确认同步（覆盖这里保存的同名集）"}
+                      {syncGithub.isPending ? "同步中…" : "确认同步（所有剧，覆盖这里保存的同名集）"}
                     </button>
                     <button type="button" onClick={() => setConfirmSync(false)} className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm">
                       算了
@@ -1777,8 +1831,8 @@ export function App() {
               </label>
               <div className="mt-1.5 flex flex-wrap gap-1">
                 {SNIPPETS.map((s) => (
-                  <button key={s.label} type="button" onClick={() => insertSnippet(s.text)} className="rounded-md bg-[var(--bg)] px-2 py-1 text-xs text-[var(--dim)] hover:text-[var(--text)]" style={{ minHeight: 28 }}>
-                    ＋{s.label}
+                  <button key={s.label} type="button" onClick={() => insertSnippet(inShowWords(s.text, apps))} className="rounded-md bg-[var(--bg)] px-2 py-1 text-xs text-[var(--dim)] hover:text-[var(--text)]" style={{ minHeight: 28 }}>
+                    ＋{inShowWords(s.label, apps)}
                   </button>
                 ))}
               </div>
@@ -1840,7 +1894,7 @@ export function App() {
               {notice && <p className="mt-2 text-sm text-[var(--dim)]" role="status">{notice}</p>}
               <details className="mt-3">
                 <summary className="cursor-pointer text-sm font-bold">剧本怎么写</summary>
-                <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg bg-[var(--bg)] p-3 font-mono text-xs leading-relaxed">{DSL_HELP}</pre>
+                <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg bg-[var(--bg)] p-3 font-mono text-xs leading-relaxed">{dslHelp(apps)}</pre>
               </details>
             </div>
           </section>
