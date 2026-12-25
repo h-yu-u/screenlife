@@ -13,13 +13,13 @@
 | 集 | 标题 | 剧本 | 开头钩子 → 结尾悬念 |
 | --- | --- | --- | --- |
 | 1 | 开机 | [scripts/ep01.txt](scripts/ep01.txt) | 2000 年，只有我的电脑里有 AI → 未来二十年什么最赚钱 |
-| 2 | 蓝屏 | [scripts/ep02.txt](scripts/ep02.txt) | 它说能预知未来，然后蓝屏了 → 7 天冲期中第一 |
+| 2 | 蓝屏 | [scripts/ep02.txt](scripts/ep02.txt) | 它说能预知未来，然后蓝屏了 → 倒数第三，六周冲期中第一 |
 | 3 | 期中测验 | [scripts/ep03.txt](scripts/ep03.txt) | 倒数第三拿了满分，老师叫我去办公室 → 200 块的单子找上门 |
 | 4 | 第一桶金 | [scripts/ep04.txt](scripts/ep04.txt) | 交货前一晚代码全没了 → 500 块，接还是不接 |
 | 5 | 老爸 | [scripts/ep05.txt](scripts/ep05.txt) | 好友申请，验证信息「我是你爸」 → 开学后会遇见苏晴 |
 | 6 | 互联网有没有未来 | [scripts/ep06.txt](scripts/ep06.txt) | 全网唱衰，年级第一私信我 → CIH 病毒要来了 |
-| 7 | CIH 病毒 | [scripts/ep07.txt](scripts/ep07.txt) | 我警告全校，他们笑我 → 陌生人查看了我的资料 |
-| 8 | 陌生人（季末） | [scripts/ep08.txt](scripts/ep08.txt) | 有人警告我：它不是来帮你的 → 我该相信谁 |
+| 7 | CIH 病毒 | [scripts/ep07.txt](scripts/ep07.txt) | 我警告全校 26 号有病毒，它 25 号就来了 → 陌生人查看了我的资料 |
+| 8 | 陌生人（季末） | [scripts/ep08.txt](scripts/ep08.txt) | 有人警告我：它不是来帮你的 → 记事本里自己多出一行「他在骗你」 |
 
 ## 仓库结构
 
