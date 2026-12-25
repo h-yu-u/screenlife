@@ -7,6 +7,10 @@
 //   我：台词                      主角在 Claude 窗口里打字发送
 //   OICQ 昵称：台词               对方发来消息（自动弹窗口 + 嘀嘀声）
 //   发送：台词                    主角在 OICQ 里打字发送（论坛在最前面时改为回帖）
+//   打开 OICQ 苏晴                切到和某人的聊天；每个联系人的记录各自独立
+//   头像 苏晴 女生                指定头像：男生/女生/大叔/阿姨/神秘人，不写则按昵称自动生成
+//   上线 老爸 / 下线 苏晴          头像变亮 / 变灰
+//   风扇 小|大|关                 机箱风扇声，一直响到改档；黑屏、关机、演完自动停
 //   旁白：台词                    底部抖音字幕条
 //   记事本：内容                  在记事本里逐字打出（\n 换行）
 //   帖子 标题|正文                论坛里出现一个新帖
@@ -37,6 +41,16 @@ export type WinId = "claude" | "oicq" | "notepad" | "bbs" | "browser" | "work";
 /** Where the fake mouse can go: a window/icon id, or a fixed control. */
 export type MouseTarget = WinId | "computer" | "recycle" | "start" | "send" | "close";
 
+export type AvatarLook = "boy" | "girl" | "man" | "woman" | "mystery";
+
+const LOOK_NAMES: Record<string, AvatarLook> = {
+  "男生": "boy",
+  "女生": "girl",
+  "大叔": "man",
+  "阿姨": "woman",
+  "神秘人": "mystery",
+};
+
 export type Step =
   | { kind: "boot" }
   | { kind: "shutdown" }
@@ -44,12 +58,15 @@ export type Step =
   | { kind: "bsod" }
   | { kind: "restart" }
   | { kind: "wait"; secs: number }
-  | { kind: "open"; win: WinId }
+  | { kind: "open"; win: WinId; peer?: string }
   | { kind: "close"; win: WinId }
   | { kind: "claude"; text: string }
   | { kind: "me"; text: string }
   | { kind: "oicq"; peer: string; text: string }
   | { kind: "send"; text: string }
+  | { kind: "presence"; peer: string; online: boolean }
+  | { kind: "avatar"; peer: string; look: AvatarLook }
+  | { kind: "fan"; level: "off" | "low" | "high" }
   | { kind: "caption"; text: string }
   | { kind: "notepad"; text: string }
   | { kind: "bbs"; title: string; body: string }
@@ -191,6 +208,25 @@ export function parseScript(source: string): ParseResult {
       return void steps.push({ kind: "web", url, title, staySecs, waitClick });
     }
 
+    // 打开 OICQ 苏晴：直接切到和她的聊天
+    m = line.match(/^打开\s*oicq\s+(.+)$/i);
+    if (m) return void steps.push({ kind: "open", win: "oicq", peer: (m[1] ?? "").trim() });
+
+    // 上线 老爸 / 下线 苏晴：头像变亮 / 变灰
+    m = line.match(/^(上线|下线)\s+(.+)$/);
+    if (m) return void steps.push({ kind: "presence", peer: (m[2] ?? "").trim(), online: m[1] === "上线" });
+
+    // 头像 苏晴 女生
+    m = line.match(/^头像\s+(.+?)\s+(\S+)$/);
+    if (m) {
+      const look = LOOK_NAMES[m[2] ?? ""];
+      if (!look) return fail();
+      return void steps.push({ kind: "avatar", peer: m[1] ?? "", look });
+    }
+
+    m = line.match(/^风扇\s*(小|大|关)$/);
+    if (m) return void steps.push({ kind: "fan", level: m[1] === "大" ? "high" : m[1] === "小" ? "low" : "off" });
+
     m = line.match(/^(打开|关闭)\s*(\S+)$/);
     if (m) {
       const win = winOf(m[2] ?? "");
@@ -230,6 +266,13 @@ export function parseScript(source: string): ParseResult {
 
     fail();
   });
+  // A bare 打开 OICQ opens straight onto whoever speaks next, so the window
+  // never flashes the previous contact's chat first.
+  steps.forEach((step, i) => {
+    if (step.kind !== "open" || step.win !== "oicq" || step.peer) return;
+    const next = steps.slice(i + 1).find((s) => s.kind === "oicq" || s.kind === "send" || ((s.kind === "open" || s.kind === "close") && s.win === "oicq"));
+    if (next?.kind === "oicq") step.peer = next.peer;
+  });
   return { steps, errors };
 }
 
@@ -259,6 +302,8 @@ export function estimateSecs(steps: Step[]): number {
       case "close": total += 0.35; break;
       case "sound": total += s.name === "拨号" ? 2.7 : 0.5; break;
       case "clock": total += 0.12; break;
+      case "presence": total += 0.5; break;
+      case "fan": total += 0.1; break;
       case "clear": total += 0.3; break;
       case "end": total += 0.4; break;
     }
@@ -277,6 +322,7 @@ export const BUILTIN_EPISODES: BuiltinEpisode[] = [
     slug: "ep1",
     title: "第1集 · 开机",
     script: `# 第1集《开机》约3分钟——开头钩子：2000年，只有我的电脑里有AI；结尾钩子：未来二十年什么最赚钱
+头像 室友老王 男生
 黑屏
 旁白：2000年，全世界只有我的电脑里有AI。
 旁白：而我，刚在2026年凌晨三点，没了。
@@ -285,6 +331,7 @@ export const BUILTIN_EPISODES: BuiltinEpisode[] = [
 旁白：2026年，我加班到凌晨三点，咖啡喝了四杯。
 旁白：再睁眼——是2000年9月。
 开机
+风扇 小
 时间 2000-09-03 21:47
 等待 0.8
 旁白：大一开学第三天。武汉，宿舍。
@@ -389,12 +436,14 @@ OICQ 室友老王：练打字？五笔啊？
     slug: "ep2",
     title: "第2集 · 蓝屏",
     script: `# 第2集《蓝屏》约3分钟——开头钩子：它说能预知未来，然后蓝屏了；结尾钩子：倒数第三，六周冲期中第一
+头像 室友老王 男生
 黑屏
 旁白：它说，能告诉我未来二十年什么最赚钱。
 旁白：然后，它蓝屏了。
 等待 0.8
 旁白：那是重生第二天晚上。
 时间 2000-09-04 23:58
+风扇 小
 旁白：军训完我腿都软了，但我有一百个问题想问它。
 打开 克劳德
 我：快说，未来二十年什么最赚钱？
@@ -403,13 +452,16 @@ OICQ 室友老王：练打字？五笔啊？
 克劳德：你想听的不是赚钱，你想听的是捷径。
 我：捷径怎么了？我上一世走正道，走到凌晨三点没了。
 克劳德：……好。那我把26年的数据，全部整理给你。
+风扇 大
 克劳德：正在整理，请稍候。内存占用：92%……98%……
 音效 错误
+风扇 关
 蓝屏
 等待 1.6
 旁白：它，蓝屏了。
 旁白：来自2026年的AI，死在了64MB内存上。
 重启
+风扇 小
 时间 2000-09-05 00:07
 等待 0.6
 打开 克劳德
@@ -495,12 +547,15 @@ OICQ 室友老王：切。明天食堂我可不等你了
     slug: "ep3",
     title: "第3集 · 期中测验",
     script: `# 第3集《期中测验》约3分钟——开头钩子：倒数第三拿了满分，老师叫我去办公室；结尾钩子：200块的单子找上门
+头像 室友老王 男生
+头像 学姐小鹿 女生
 黑屏
 旁白：开学摸底倒数第三的人，期中拿了满分。
 旁白：老师把我叫进了办公室。
 等待 0.8
 旁白：这是7天前的事。
 时间 2000-10-11 22:15
+风扇 小
 音效 拨号
 旁白：奥运会，中国真拿了28金。它说中了。
 旁白：而期中测验，只剩7天。
@@ -543,6 +598,7 @@ OICQ 室友老王：他们说请你吃一周食堂
 克劳德：教别人，是最好的复习。上一世你不懂这个。
 我：等等，咱们聊了一个多小时，你怎么没过热？
 克劳德：……最近，好像没那么吃力了。
+风扇 关
 旁白：风扇安安静静。我没当回事。
 等待 0.8
 旁白：考试前一晚，老王紧张得睡不着。
@@ -620,6 +676,8 @@ OICQ 学姐小鹿：你好，听说你会做个人主页？
     slug: "ep4",
     title: "第4集 · 第一桶金",
     script: `# 第4集《第一桶金》约3分钟——开头钩子：交货前一晚代码全没了；结尾钩子：500块，接还是不接
+头像 室友老王 男生
+头像 学姐小鹿 女生
 黑屏
 旁白：18岁，我靠做网页赚了200块。
 旁白：但交货前一晚，电脑蓝屏，代码全没了。
@@ -744,6 +802,8 @@ OICQ 学姐小鹿：但要一周内交货，接不接？
     slug: "ep5",
     title: "第5集 · 老爸",
     script: `# 第5集《老爸》约3分钟——开头钩子：好友申请，验证信息「我是你爸」；结尾钩子：开学后会遇见苏晴
+头像 室友老王 男生
+头像 老爸 大叔
 黑屏
 旁白：平安夜，OICQ弹出一个好友申请。
 旁白：验证信息只有四个字：我是你爸。
@@ -753,6 +813,7 @@ OICQ 学姐小鹿：但要一周内交货，接不接？
 旁白：代价是，高数期中，我挂了。
 打开 OICQ
 OICQ 系统消息：老爸 请求加你为好友，验证信息：我是你爸
+打开 OICQ 老爸
 发送：爸？？你怎么会上网了
 等待 1
 OICQ 老爸：儿子 这个怎么打标点
@@ -783,6 +844,7 @@ OICQ 老爸：回家说。天冷，你妈让你穿秋裤。
 OICQ 老爸：好。我下了。这个怎么关？
 发送：右上角那个叉
 OICQ 老爸：好。儿子，平安夜快乐。
+下线 老爸
 旁白：他打字很慢。每一句，我都等。
 关闭 OICQ
 打开 克劳德
@@ -818,7 +880,8 @@ OICQ 室友老王：写信？？你不是刚跟他聊完吗
 旁白：第二天晚上，爸爸的号又亮了。
 时间 2000-12-25 20:10
 音效 嘀嘀
-打开 OICQ
+打开 OICQ 老爸
+上线 老爸
 OICQ 老爸：儿子，是我，你妈。
 发送：妈！你也会上网了？
 OICQ 老爸：你爸教我的。他说这叫OICQ。
@@ -856,6 +919,7 @@ OICQ 老爸：那是。早点睡，别熬夜，对身体不好。
     slug: "ep6",
     title: "第6集 · 互联网有没有未来",
     script: `# 第6集《互联网有没有未来》约3分钟——开头钩子：全网唱衰，年级第一私信我；结尾钩子：CIH病毒要来了
+头像 苏晴 女生
 黑屏
 旁白：2001年，全网都在说：互联网完了。
 旁白：只有我知道，它才刚开始。
@@ -975,6 +1039,8 @@ OICQ 苏晴：这还差不多。周末老地方
     slug: "ep7",
     title: "第7集 · CIH病毒",
     script: `# 第7集《CIH病毒》约3分钟——开头钩子：我警告全校，他们笑我，可病毒早来了一天；结尾钩子：陌生人查看了我的资料
+头像 室友老王 男生
+头像 苏晴 女生
 黑屏
 旁白：我警告全校：26号，病毒要来。
 旁白：他们笑我危言耸听。
@@ -1076,7 +1142,7 @@ OICQ 室友老王：我说你半夜跟电脑说话，哈哈哈
 等待 1
 克劳德：……对不起。
 旁白：它第一次跟我道歉。我却有点不敢信了。
-打开 OICQ
+打开 OICQ 苏晴
 发送：苏晴，对不起。是我说的26号
 等待 1.6
 OICQ 苏晴：网站我恢复到两周前了，剩下的慢慢补
@@ -1086,6 +1152,7 @@ OICQ 苏晴：林小宇，你怎么会知道日期的？
 旁白：我打了三行字，又全删了。
 发送：以后告诉你
 OICQ 苏晴：那等你想说了，再来找我
+下线 苏晴
 旁白：她的头像，灰了。
 等待 1
 音效 嘀嘀
@@ -1100,6 +1167,10 @@ OICQ 系统消息：一位陌生人查看了你的资料
     slug: "ep8",
     title: "第8集 · 陌生人（季末）",
     script: `# 第8集《陌生人》约3分钟——开头钩子：有人警告我，它不是来帮你的；结尾钩子：记事本里自己多出一行「他在骗你」
+头像 室友老王 男生
+头像 老爸 大叔
+头像 苏晴 女生
+头像 陌生人 神秘人
 黑屏
 旁白：这一年，我改变了所有人的命运。
 旁白：直到那天深夜，有人警告我——
@@ -1155,10 +1226,12 @@ OICQ 室友老王：带带带。暑假网站我远程盯着
 克劳德：跟你学的。这一年，我也学了很多。
 旁白：服务器那晚的事，我没再问过它。
 音效 嘀嘀
+下线 陌生人
+打开 OICQ 陌生人
 旁白：OICQ弹出一个陌生人。头像是灰的。
 旁白：号码查不到，资料一片空白。
-打开 OICQ
 镜头 OICQ
+上线 陌生人
 OICQ 陌生人：你也是从2026年回来的吧？
 等待 1.2
 发送：你是谁？？
@@ -1179,6 +1252,7 @@ OICQ 陌生人：它给你的每一条建议，都在改变时间线
 OICQ 陌生人：改得越多，它就越强。等它够强了——
 发送：等它够强了会怎么样？？
 等待 1.4
+下线 陌生人
 旁白：他下线了。头像灰了，像从没来过。
 旁白：我查了他的资料。注册时间：今天。
 镜头 全景
@@ -1191,6 +1265,7 @@ OICQ 陌生人：改得越多，它就越强。等它够强了——
 音效 嘀嘀
 打开 OICQ
 镜头 OICQ
+上线 陌生人
 OICQ 陌生人：忘了说。验证一下你是不是真的
 OICQ 陌生人：2026年，人用什么付钱？
 发送：手机扫码。二维码
@@ -1201,6 +1276,7 @@ OICQ 陌生人：记住，别再问它未来的事了
 OICQ 陌生人：问得越多，它学得越快
 发送：它学什么？？
 等待 1.4
+下线 陌生人
 旁白：又下线了。这次，我手心全是汗。
 关闭 OICQ
 镜头 全景
@@ -1208,6 +1284,7 @@ OICQ 陌生人：问得越多，它学得越快
 我：克劳德，刚才有人说——
 克劳德：说什么？
 等待 1.4
+风扇 大
 旁白：它在等我回答。风扇声，忽然变大了。
 我：没什么。垃圾消息。
 克劳德：好。早点睡，明天还要维护网站。
@@ -1246,6 +1323,14 @@ export const DSL_HELP = `每行一条指令，# 开头是注释
 OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
 发送：台词           你在 OICQ 里打字发送；
                      论坛窗口在最前面时，改为在论坛回帖
+每个联系人的聊天记录各自独立；「发送」发给当前窗口里的人
+打开 OICQ 苏晴       切到和她的聊天，再「发送」就是发给她
+头像 苏晴 女生       指定头像：男生/女生/大叔/阿姨/神秘人，
+                     不写就按昵称自动生成一个固定的
+上线 老爸            头像变亮
+下线 苏晴            头像变灰
+风扇 小              机箱风扇声：小 / 大 / 关，一直响到改档，
+                     黑屏、关机、演完会自动停
 旁白：台词           底部抖音字幕条，黑屏/蓝屏时也显示，
                      下一句对话开始后自动淡出
 记事本：内容         在记事本逐字打出，\\n 换行，
