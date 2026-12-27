@@ -681,8 +681,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
     }
     return (
       <div className="win98-bevel-in m-1 flex-1 overflow-y-auto p-3 text-[13px] text-black">
-        <p>回收站是空的。</p>
-        {world.recycleNote && <p className="mt-2 text-[#808080]">{world.recycleNote}</p>}
+        <p>{world.recycleNote || "回收站是空的。"}</p>
       </div>
     );
   };
