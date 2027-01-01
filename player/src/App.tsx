@@ -318,6 +318,10 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
     }
   }, [stage.work?.waiting, stage.work?.loaded, stage.work?.seq]);
 
+  // As in Windows, the Start menu closes when another window comes to the front.
+  const frontWin = stage.open.at(-1);
+  useEffect(() => setStartOpen(false), [frontWin]);
+
   // Switching contact (or reopening OICQ) lands on the latest message at once
   // instead of scrolling through the whole history.
   const oicqOpen = stage.open.includes("oicq");
