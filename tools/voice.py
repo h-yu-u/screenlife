@@ -4,10 +4,14 @@
 安装：pip install qwen-tts soundfile numpy，另外需要 ffmpeg
 运行：python tools/voice.py shows/online
       python tools/voice.py shows/online --redo "她失踪26年了。"   重念一句
+      python tools/voice.py shows/online --design "四十多岁男性，嗓音沙哑疲惫"
+                                          按描述造一个新声音，全部重念
 
 只生成还没有录音的句子，剧本里删掉的句子会连录音一起清掉。
 声音、语气和读法在 voice/voice.json 里改：
-  speaker   音色，如 Uncle_Fu（低沉男声）、Dylan（年轻男声）、Serena（女声）
+  ref       照着一段参考录音的声音念（--design 会自动生成），有它时下面两项不起作用。
+            只用模型造出来的声音，或者本人同意使用的录音
+  speaker   现成音色，如 Uncle_Fu（低沉男声）、Dylan（年轻男声）、Serena（女声）
   style     用一句话描述语气
   tempo     语速倍数，1 是原速，不变调
   say       个别句子的读法，键是剧本原文，值是要念的字，比如把号码写成汉字
@@ -21,7 +25,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-"
+REF_TEXT = "她失踪二十六年了。刚刚，她上线了。警察一直在找那个陌生网友，找了二十六年。号码，零零零，幺二三幺。是我。"
+MAX_TOKENS = 320  # about 25 seconds; stops a line that fails to end
 DEFAULTS = {"speaker": "Uncle_Fu", "style": "低沉克制的旁白，语速自然。", "tempo": 1, "say": {}, "lines": {}}
 
 
@@ -62,12 +68,38 @@ def trim(wave, rate: int):
     return out * gain
 
 
+def load(kind: str, models: str | None):
+    """kind: CustomVoice (ready-made voices), VoiceDesign (from a description) or Base (copies a reference)."""
+    import torch
+    from qwen_tts import Qwen3TTSModel
+
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    source = str(Path(models) / kind) if models else MODEL + kind
+    return Qwen3TTSModel.from_pretrained(
+        source, device_map=device, dtype=torch.float32 if device == "cpu" else torch.bfloat16
+    )
+
+
+def save(folder: Path, name: str, wave, rate: int, tempo: float = 1) -> float:
+    import soundfile as sf
+
+    sf.write(folder / "tmp.wav", wave, rate)
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", folder / "tmp.wav",
+         "-af", f"atempo={tempo}", "-b:a", "96k", folder / name],
+        check=True,
+    )
+    (folder / "tmp.wav").unlink()
+    return round(len(wave) / rate / tempo, 2)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("show", type=Path)
     ap.add_argument("--redo", action="append", default=[], metavar="原文")
     ap.add_argument("--seed", type=int, default=7, help="换一个数，同一句会念得不一样")
-    ap.add_argument("--model", default=MODEL, help="模型名或本地文件夹")
+    ap.add_argument("--design", metavar="描述", help="按描述造一个新声音，并用它重念全部旁白")
+    ap.add_argument("--models", help="本地模型文件夹，里面分 CustomVoice、VoiceDesign、Base；不写就自动下载")
     args = ap.parse_args()
 
     folder = args.show / "voice"
@@ -80,32 +112,34 @@ def main() -> None:
         if line not in wanted:
             sys.exit(f"剧本里没有这句旁白：{line}")
     data["lines"] = {k: v for k, v in data["lines"].items() if k in wanted}
+    if args.design:
+        import torch
+
+        torch.manual_seed(args.seed)
+        waves, rate = load("VoiceDesign", args.models).generate_voice_design(
+            text=REF_TEXT, language="Chinese", instruct=args.design, max_new_tokens=MAX_TOKENS
+        )
+        save(folder, "ref.mp3", trim(waves[0], rate), rate)
+        data["ref"] = {"file": "ref.mp3", "text": REF_TEXT, "design": args.design}
+        data["lines"] = {}
     todo = [line for line in wanted if line in args.redo or line not in data["lines"]]
 
     if todo:
-        import soundfile as sf
         import torch
-        from qwen_tts import Qwen3TTSModel
 
-        device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        model = Qwen3TTSModel.from_pretrained(
-            args.model, device_map=device, dtype=torch.float32 if device == "cpu" else torch.bfloat16
-        )
+        ref = data.get("ref")
+        model = load("Base" if ref else "CustomVoice", args.models)
+        if ref:
+            prompt = model.create_voice_clone_prompt(ref_audio=str(folder / ref["file"]), ref_text=ref["text"])
         for line in todo:
             torch.manual_seed(args.seed)
-            waves, rate = model.generate_custom_voice(
-                text=data["say"].get(line, line), language="Chinese", speaker=data["speaker"], instruct=data["style"]
+            say = {"text": data["say"].get(line, line), "language": "Chinese", "max_new_tokens": MAX_TOKENS}
+            waves, rate = (
+                model.generate_voice_clone(**say, voice_clone_prompt=prompt) if ref
+                else model.generate_custom_voice(**say, speaker=data["speaker"], instruct=data["style"])
             )
-            wave = trim(waves[0], rate)
             name = hashlib.sha1(line.encode()).hexdigest()[:10] + ".mp3"
-            sf.write(folder / "tmp.wav", wave, rate)
-            subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-i", folder / "tmp.wav",
-                 "-af", f"atempo={data['tempo']}", "-b:a", "96k", folder / name],
-                check=True,
-            )
-            (folder / "tmp.wav").unlink()
-            data["lines"][line] = {"file": name, "secs": round(len(wave) / rate / data["tempo"], 2)}
+            data["lines"][line] = {"file": name, "secs": save(folder, name, trim(waves[0], rate), rate, data["tempo"])}
             print(f"{data['lines'][line]['secs']:5.2f}s  {line}", flush=True)
 
     data["lines"] = {line: data["lines"][line] for line in wanted}
