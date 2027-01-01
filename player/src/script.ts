@@ -13,6 +13,9 @@
 //   风扇 小|大|关                 机箱风扇声，一直响到改档；黑屏、关机、演完自动停
 //   旁白：台词                    底部抖音字幕条
 //   记事本：内容                  在记事本里逐字打出（\n 换行）
+//   记事本 代价.txt：内容         写进指定文件；打开 记事本 代价.txt 切到它
+//   放进回收站 代价.txt|内容      回收站里多一个文件，鼠标双击 代价.txt 打开
+//   打了又删：台词                在聊天框里打完又删掉，不发出去
 //   帖子 标题|正文                论坛里出现一个新帖
 //   打开网页 http://127.0.0.1:5173/ 标题=我的作品 停留=15
 //                                在 IE 窗口里嵌入本地作品（只支持 127.0.0.1），
@@ -39,10 +42,10 @@
 
 import { DEFAULT_WORLD, type AppId, type World } from "./show";
 
-export type WinId = "claude" | "oicq" | "notepad" | "bbs" | "browser" | "work";
+export type WinId = "claude" | "oicq" | "notepad" | "bbs" | "browser" | "work" | "computer" | "recycle";
 
 /** Where the fake mouse can go: a window/icon id, or a fixed control. */
-export type MouseTarget = WinId | "computer" | "recycle" | "start" | "send" | "close";
+export type MouseTarget = WinId | "file" | "start" | "send" | "close";
 
 export type AvatarLook = "boy" | "girl" | "man" | "woman" | "mystery";
 
@@ -61,22 +64,24 @@ export type Step =
   | { kind: "bsod" }
   | { kind: "restart" }
   | { kind: "wait"; secs: number }
-  | { kind: "open"; win: WinId; peer?: string }
+  | { kind: "open"; win: WinId; peer?: string; file?: string }
   | { kind: "close"; win: WinId }
   | { kind: "claude"; text: string }
   | { kind: "me"; text: string }
   | { kind: "oicq"; peer: string; text: string }
   | { kind: "send"; text: string }
+  | { kind: "erase"; text: string }
   | { kind: "presence"; peer: string; online: boolean }
   | { kind: "avatar"; peer: string; look: AvatarLook }
   | { kind: "fan"; level: "off" | "low" | "high" }
   | { kind: "caption"; text: string }
-  | { kind: "notepad"; text: string }
+  | { kind: "notepad"; text: string; file?: string }
+  | { kind: "recycle"; file: string; text: string }
   | { kind: "bbs"; title: string; body: string }
   | { kind: "web"; url: string; title: string; staySecs: number | null; waitClick: boolean }
   | { kind: "camera"; win: WinId | null; scale: number | null }
   | { kind: "card"; title: string; sub: string; staySecs: number }
-  | { kind: "mouse"; target: MouseTarget; mode: "move" | "click" | "double" }
+  | { kind: "mouse"; target: MouseTarget; mode: "move" | "click" | "double"; file?: string }
   | { kind: "mouseHide" }
   | { kind: "sound"; name: string }
   | { kind: "clock"; label: string }
@@ -99,6 +104,8 @@ const WIN_NAMES: Record<string, WinId> = {
   "ie": "browser",
   "作品": "work",
   "网页": "work",
+  "我的电脑": "computer",
+  "回收站": "recycle",
 };
 
 type Apps = World["apps"];
@@ -111,8 +118,6 @@ function windowNames(apps: Apps): Record<string, WinId> {
 }
 
 const CONTROL_NAMES: Record<string, MouseTarget> = {
-  "我的电脑": "computer",
-  "回收站": "recycle",
   "开始": "start",
   "开始菜单": "start",
   "发送": "send",
@@ -122,6 +127,8 @@ const CONTROL_NAMES: Record<string, MouseTarget> = {
   "叉": "close",
   "×": "close",
 };
+
+const RECYCLE_LINE = /^放进回收站\s+([^|]*[^|\s])\s*(?:\|(.*))?$/;
 
 export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): ParseResult {
   const winNames = windowNames(apps);
@@ -137,10 +144,17 @@ export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): Pa
   const openChat = new RegExp(`^打开\\s*(?:${namesOf("oicq")})\\s+(.+)$`, "i");
   const claudeLine = new RegExp(`^(?:${namesOf("claude")})\\s*[:：]\\s*(.+)$`, "i");
   const chatLine = new RegExp(`^(?:${namesOf("oicq")})\\s+(.+?)\\s*[:：]\\s*(.+)$`, "i");
-  const notepadLine = new RegExp(`^(?:${namesOf("notepad")})\\s*[:：]\\s*(.+)$`, "i");
+  const notepadLine = new RegExp(`^(?:${namesOf("notepad")})(?:\\s+([^:：]+?))?\\s*[:：]\\s*(.+)$`, "i");
+  const openNote = new RegExp(`^打开\\s*(?:${namesOf("notepad")})\\s+(.+)$`, "i");
   const steps: Step[] = [];
   const errors: { line: number; text: string }[] = [];
   const lines = source.split("\n");
+  // Files the fake mouse can point at, by lower-cased name.
+  const binFiles = new Map<string, string>();
+  for (const line of lines) {
+    const name = line.trim().match(RECYCLE_LINE)?.[1];
+    if (name) binFiles.set(name.toLowerCase(), name);
+  }
   lines.forEach((rawLine, i) => {
     const line = rawLine.trim();
     if (!line || line.startsWith("#") || line.startsWith("//")) return;
@@ -194,11 +208,13 @@ export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): Pa
     }
     m = line.match(/^鼠标\s*(移动到|移动|移到|点击|单击|双击)?\s*(.+)$/);
     if (m) {
-      const target = mouseNames[(m[2] ?? "").trim().toLowerCase()];
+      const name = (m[2] ?? "").trim().toLowerCase();
+      const file = binFiles.get(name);
+      const target = mouseNames[name] ?? (file ? "file" : undefined);
       if (!target) return fail();
       const verb = m[1] ?? "移动";
       const mode = verb === "双击" ? "double" : verb === "点击" || verb === "单击" ? "click" : "move";
-      return void steps.push({ kind: "mouse", target, mode });
+      return void steps.push({ kind: "mouse", target, mode, ...(target === "file" ? { file } : {}) });
     }
 
     // 打开网页 http://127.0.0.1:5173/ 标题=我的作品 停留=15 | 等待点击
@@ -232,6 +248,13 @@ export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): Pa
     // 打开 OICQ 苏晴：直接切到和她的聊天
     m = line.match(openChat);
     if (m) return void steps.push({ kind: "open", win: "oicq", peer: (m[1] ?? "").trim() });
+
+    // 打开 记事本 代价.txt：切到这个文件
+    m = line.match(openNote);
+    if (m) return void steps.push({ kind: "open", win: "notepad", file: (m[1] ?? "").trim() });
+
+    m = line.match(RECYCLE_LINE);
+    if (m) return void steps.push({ kind: "recycle", file: m[1] ?? "", text: (m[2] ?? "").replace(/\\n/g, "\n") });
 
     // 上线 老爸 / 下线 苏晴：头像变亮 / 变灰
     m = line.match(/^(上线|下线)\s+(.+)$/);
@@ -267,11 +290,14 @@ export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): Pa
     m = line.match(/^发送\s*[:：]\s*(.+)$/);
     if (m) return void steps.push({ kind: "send", text: m[1] ?? "" });
 
+    m = line.match(/^打了又删\s*[:：]\s*(.+)$/);
+    if (m) return void steps.push({ kind: "erase", text: (m[1] ?? "").replace(/\\n/g, "\n") });
+
     m = line.match(/^(?:旁白|字幕)\s*[:：]\s*(.+)$/);
     if (m) return void steps.push({ kind: "caption", text: m[1] ?? "" });
 
     m = line.match(notepadLine);
-    if (m) return void steps.push({ kind: "notepad", text: (m[1] ?? "").replace(/\\n/g, "\n") });
+    if (m) return void steps.push({ kind: "notepad", text: (m[2] ?? "").replace(/\\n/g, "\n"), ...(m[1] ? { file: m[1] } : {}) });
 
     m = line.match(/^帖子\s+(.+)$/);
     if (m) {
@@ -294,6 +320,12 @@ export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): Pa
     const next = steps.slice(i + 1).find((s) => s.kind === "oicq" || s.kind === "send" || ((s.kind === "open" || s.kind === "close") && s.win === "oicq"));
     if (next?.kind === "oicq") step.peer = next.peer;
   });
+  // Likewise a bare 打开 记事本 opens on the file written next.
+  steps.forEach((step, i) => {
+    if (step.kind !== "open" || step.win !== "notepad" || step.file) return;
+    const next = steps.slice(i + 1).find((s) => s.kind === "notepad" || ((s.kind === "open" || s.kind === "close") && s.win === "notepad"));
+    if (next?.kind === "notepad" && next.file) step.file = next.file;
+  });
   return { steps, errors };
 }
 
@@ -310,6 +342,7 @@ export function estimateSecs(steps: Step[]): number {
       case "wait": total += s.secs; break;
       case "claude": total += 1.3 + s.text.length * 0.075; break;
       case "me": case "send": total += 0.85 + s.text.length * 0.095; break;
+      case "erase": total += 1.3 + s.text.length * 0.14; break;
       case "oicq": total += 1.1 + s.text.length * 0.055; break;
       case "caption": total += Math.min(2.8, Math.max(0.9, s.text.length * 0.085)); break;
       case "notepad": total += 0.5 + s.text.length * 0.065; break;
@@ -349,6 +382,8 @@ const DSL_HELP = `每行一条指令，# 开头是注释
 OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
 发送：台词           你在 OICQ 里打字发送；
                      论坛窗口在最前面时，改为在论坛回帖
+打了又删：台词       在最前面的聊天框里打字，停一下再全部删掉，
+                     不发出去，\\n 换行
 每个联系人的聊天记录各自独立；「发送」发给当前窗口里的人
 打开 OICQ 苏晴       切到和她的聊天，再「发送」就是发给她
 头像 苏晴 女生       指定头像：男生/女生/大叔/阿姨/神秘人，
@@ -361,6 +396,13 @@ OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
                      下一句对话开始后自动淡出
 记事本：内容         在记事本逐字打出，\\n 换行，
                      每条指令之间自动空一行
+记事本 代价.txt：内容  写进指定的文件，每个文件各自独立；
+                     不写文件名就接着写当前打开的文件
+打开 记事本 代价.txt  切到这个文件
+放进回收站 代价.txt|内容
+                     回收站图标变满，里面多一个能打开的文件；
+                     「打开 / 关闭 / 镜头 回收站」也能用
+鼠标双击 代价.txt    在回收站里双击打开这个文件
 帖子 标题|正文       论坛里出现新帖
 打开网页 http://127.0.0.1:5173/ 标题=我的作品 停留=15
                      在 IE 窗口里展示你本地跑的网页/游戏，
