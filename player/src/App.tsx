@@ -28,7 +28,7 @@ interface CameraState { win: string; scale: number | null; seq: number }
 /** Full-screen black title/time card overlay. */
 interface CardState { title: string; sub: string; seq: number; leaving: boolean }
 /** Scripted fake mouse. target is resolved by the player before it moves. */
-interface CursorTarget { type: "icon" | "win" | "start" | "send" | "close"; win: string }
+interface CursorTarget { type: "icon" | "file" | "win" | "start" | "send" | "close"; win: string }
 interface CursorState {
   visible: boolean;
   target: CursorTarget | null;
@@ -41,6 +41,7 @@ interface CursorState {
 interface StageState {
   phase: Phase;
   open: string[];
+  minimized: string[];
   claudeMsgs: Msg[];
   /** Every OICQ message; each belongs to one contact's chat (Msg.peer). */
   oicqMsgs: Msg[];
@@ -50,7 +51,12 @@ interface StageState {
   oicqOffline: string[];
   /** Looks the script assigned with 头像. */
   oicqLooks: Record<string, AvatarLook>;
-  notepad: string;
+  /** Notepad files by name; "" is the unnamed one. */
+  notes: Record<string, string>;
+  /** File the notepad window is showing. */
+  noteFile: string;
+  /** Files the script put in the recycle bin. */
+  bin: { name: string; text: string }[];
   posts: Post[];
   caption: string;
   captionSeq: number;
@@ -72,6 +78,7 @@ const hasGreeting = (world: World): boolean => world.apps.claude.visible && worl
 const idleStage = (world: World): StageState => ({
   phase: "desktop",
   open: hasGreeting(world) ? ["claude"] : [],
+  minimized: [],
   claudeMsgs: hasGreeting(world)
     ? [{ id: 0, from: world.apps.claude.speaker, text: world.apps.claude.greeting, mine: false, at: clockTimeOf(world.clock) }]
     : [],
@@ -79,7 +86,9 @@ const idleStage = (world: World): StageState => ({
   oicqPeer: "",
   oicqOffline: [],
   oicqLooks: {},
-  notepad: "",
+  notes: {},
+  noteFile: "",
+  bin: [],
   posts: [],
   caption: "",
   captionSeq: 0,
@@ -96,6 +105,20 @@ const idleStage = (world: World): StageState => ({
 
 const blankStage = (world: World): StageState => ({ ...idleStage(world), open: [], claudeMsgs: [] });
 
+
+/** Brings a window to the front, opening or un-minimizing it if needed. */
+const raise = (s: StageState, win: string): StageState => ({
+  ...s,
+  open: [...s.open.filter((w) => w !== win), win],
+  minimized: s.minimized.filter((w) => w !== win),
+});
+
+/** Switches the notepad to a file; one from the recycle bin arrives with its contents. */
+const showNote = (s: StageState, file: string): StageState => ({
+  ...s,
+  noteFile: file,
+  notes: { ...s.notes, [file]: s.notes[file] ?? s.bin.find((f) => f.name === file)?.text ?? "" },
+});
 
 /**
  * Stage state lives outside React state so that a typed character re-renders
@@ -139,6 +162,8 @@ function Icon({ kind, size = 34 }: { kind: string; size?: number }) {
       return (<svg style={s} viewBox="0 0 32 32" aria-hidden><rect x="3" y="4" width="26" height="20" fill="#c0c0c0" stroke="#000" /><rect x="6" y="7" width="20" height="14" fill="#008080" /><rect x="6" y="7" width="20" height="5" fill="#00a8a8" /><rect x="12" y="24" width="8" height="3" fill="#c0c0c0" stroke="#000" /><rect x="8" y="27" width="16" height="2" fill="#c0c0c0" stroke="#000" /></svg>);
     case "recycle":
       return (<svg style={s} viewBox="0 0 32 32" aria-hidden><path d="M9 9h14l-1.6 19H10.6L9 9z" fill="#e8e8e8" stroke="#000" /><rect x="7" y="6" width="18" height="3" fill="#c0c0c0" stroke="#000" /><path d="M13 13v11M19 13v11" stroke="#808080" strokeWidth="2" /><circle cx="22" cy="5" r="3.4" fill="#fff" stroke="#000" /></svg>);
+    case "recycle-full":
+      return (<svg style={s} viewBox="0 0 32 32" aria-hidden><path d="M9 9 7 3l6-2 2 4 4-4 6 3-2 6z" fill="#fff" stroke="#000" /><path d="M10 4l3 3M19 4l3 2" stroke="#1084d0" /><path d="M9 9h14l-1.6 19H10.6L9 9z" fill="#e8e8e8" stroke="#000" /><path d="M13 13v11M19 13v11" stroke="#808080" strokeWidth="2" /></svg>);
     case "claude":
       return (<svg style={s} viewBox="0 0 32 32" aria-hidden><rect x="4" y="4" width="24" height="24" fill="#1a1a2e" stroke="#000" /><g stroke="#f5b83d" strokeWidth="3" strokeLinecap="round"><path d="M16 8v16M9 12l14 8M23 12L9 20" /></g></svg>);
     case "oicq":
@@ -269,7 +294,6 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
   const [selectedIcon, setSelectedIcon] = useState<string | null>(null);
   const [startOpen, setStartOpen] = useState(false);
   const [posOverride, setPosOverride] = useState<Record<string, { left: number; top: number }>>({});
-  const [minimized, setMinimized] = useState<Record<string, boolean>>({});
   const [maximized, setMaximized] = useState<string | null>(null);
   const scrollRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const workFrameRef = useRef<HTMLIFrameElement | null>(null);
@@ -281,9 +305,10 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
 
   const winTitle = useCallback((win: string): string => {
     if (win === "oicq") return stage.oicqPeer ? `${world.apps.oicq.title} - ${stage.oicqPeer}` : world.apps.oicq.title;
+    if (win === "notepad" && stage.noteFile) return `${stage.noteFile} - ${world.apps.notepad.name}`;
     if (win === "work" && stage.work) return `${stage.work.title} - Microsoft Internet Explorer`;
     return winTitleOf(win, world);
-  }, [stage.oicqPeer, stage.work, world]);
+  }, [stage.noteFile, stage.oicqPeer, stage.work, world]);
 
   // Interactive work window: hand keyboard focus to the embedded page so a
   // game can be played straight away when the script is waiting on it.
@@ -308,7 +333,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
       const el = scrollRefs.current[key];
       if (el) follower.follow(el);
     }
-  }, [follower, stage.claudeMsgs, stage.oicqMsgs, stage.posts, stage.notepad, stage.draft, stage.thinking, stage.open, stage.camera]);
+  }, [follower, stage.claudeMsgs, stage.oicqMsgs, stage.posts, stage.notes, stage.noteFile, stage.draft, stage.thinking, stage.open, stage.camera]);
 
   // Windows keep the order they were opened in, and stacking is z-index only.
   // Reordering the DOM on focus would replay the open animation, reset scroll
@@ -321,12 +346,19 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
   const winOrder = orderRef.current;
 
   const bringFront = useCallback((win: string) => {
-    onStage((s) => (s.open[s.open.length - 1] === win ? s : { ...s, open: [...s.open.filter((w) => w !== win), win] }));
+    onStage((s) => (s.open[s.open.length - 1] === win && !s.minimized.includes(win) ? s : raise(s, win)));
   }, [onStage]);
 
   const openWin = useCallback((win: string) => {
-    setMinimized((m) => ({ ...m, [win]: false }));
-    onStage((s) => ({ ...s, open: [...s.open.filter((w) => w !== win), win] }));
+    onStage((s) => raise(s, win));
+  }, [onStage]);
+
+  const openFile = useCallback((file: string) => {
+    onStage((s) => raise(showNote(s, file), "notepad"));
+  }, [onStage]);
+
+  const minimize = useCallback((win: string) => {
+    onStage((s) => ({ ...s, minimized: [...s.minimized.filter((w) => w !== win), win] }));
   }, [onStage]);
 
   const closeWin = useCallback((win: string) => {
@@ -361,7 +393,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
      The target window's layout box shrinks as the wrapper scales up, so the
      window always fills the frame exactly (nothing cropped) while its text
      renders bigger — the reference videos' big-chat-box framing. */
-  const camWin = stage.camera && stage.open.includes(stage.camera.win) && !minimized[stage.camera.win]
+  const camWin = stage.camera && stage.open.includes(stage.camera.win) && !stage.minimized.includes(stage.camera.win)
     ? stage.camera.win
     : null;
   let cam = { s: 1, tx: 0, ty: 0 };
@@ -389,7 +421,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
     const stageEl = stageRef.current;
     if (!stageEl) return;
     const key = t.type === "start" ? "start" : `${t.type}-${t.win}`;
-    const el = stageEl.querySelector(`[data-cursor="${key}"]`);
+    const el = stageEl.querySelector(`[data-cursor="${CSS.escape(key)}"]`);
     if (!el) {
       const p = defaultPos(t.win, aspect);
       setCursorPos({ x: p.left + p.width / 2, y: p.top + p.height / 2 });
@@ -398,7 +430,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
     const sr = stageEl.getBoundingClientRect();
     const r = el.getBoundingClientRect();
     const fx = t.type === "win" ? 0.32 : 0.5;
-    const fy = t.type === "win" ? Math.min(0.5, 14 / Math.max(1, r.height)) : t.type === "icon" ? 0.42 : 0.5;
+    const fy = t.type === "win" ? Math.min(0.5, 14 / Math.max(1, r.height)) : t.type === "icon" || t.type === "file" ? 0.42 : 0.5;
     const sx = ((r.left + r.width * fx - sr.left) / sr.width) * 100;
     const sy = ((r.top + r.height * fy - sr.top) / sr.height) * 100;
     // Undo the camera transform: cursor lives in un-zoomed desktop coords.
@@ -417,6 +449,10 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
       sfx.click();
       if (cursor.mode === "double") openWin(t.win);
       else setSelectedIcon(t.win);
+    } else if (t.type === "file") {
+      sfx.click();
+      if (cursor.mode === "double") openFile(t.win);
+      else setSelectedIcon(`file-${t.win}`);
     } else if (t.type === "win") {
       sfx.click();
       bringFront(t.win);
@@ -503,9 +539,8 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
             ))}
             {stage.thinking && <div className="text-[#808080]">{world.apps.claude.speaker} 正在思考<span className="win98-caret">…</span></div>}
           </div>
-          <div className="win98-bevel-in mx-1 mb-1 flex min-h-9 items-center px-2 text-[13px] text-black">
-            <span className="break-words">{stage.draftTarget === "claude" ? stage.draft : ""}</span>
-            <span className="win98-caret">▌</span>
+          <div className="win98-bevel-in mx-1 mb-1 flex min-h-9 items-center px-2 py-1 text-[13px] text-black">
+            <span className="min-w-0 whitespace-pre-wrap break-words">{stage.draftTarget === "claude" ? stage.draft : ""}<span className="win98-caret">▌</span></span>
           </div>
           <div className="flex items-center justify-between px-1 pb-1 text-[11px] text-black">
             <span>{world.apps.claude.status}</span>
@@ -537,9 +572,8 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
             ))}
             {chat.length === 0 && <p className="text-[#808080]">暂无消息。好友上线时会有“嘀嘀”声。</p>}
           </div>
-          <div className="win98-bevel-in mx-1 mb-1 flex min-h-9 items-center px-2 text-[13px] text-black">
-            <span className="break-words">{stage.draftTarget === "oicq" ? stage.draft : ""}</span>
-            <span className="win98-caret">▌</span>
+          <div className="win98-bevel-in mx-1 mb-1 flex min-h-9 items-center px-2 py-1 text-[13px] text-black">
+            <span className="min-w-0 whitespace-pre-wrap break-words">{stage.draftTarget === "oicq" ? stage.draft : ""}<span className="win98-caret">▌</span></span>
           </div>
           <div className="flex justify-end px-1 pb-1">
             <span className="win98-btn px-3 py-0.5 text-[12px] text-black" data-cursor="send-oicq">发送(S)</span>
@@ -552,7 +586,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
         <div className="flex h-full flex-col">
           <div className="px-2 py-0.5 text-[12px] text-black">文件(F)&nbsp;&nbsp;编辑(E)&nbsp;&nbsp;搜索(S)&nbsp;&nbsp;帮助(H)</div>
           <div ref={(el) => { scrollRefs.current.notepad = el; }} className="win98-bevel-in m-1 min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words p-2 font-mono text-[13px] leading-relaxed text-black">
-            {stage.notepad}<span className="win98-caret">▌</span>
+            {stage.notes[stage.noteFile] ?? ""}<span className="win98-caret">▌</span>
           </div>
         </div>
       );
@@ -591,9 +625,8 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
           {isBbs && (
             <div className="mx-1 mb-1 flex items-center gap-1 text-[12px] text-black">
               <span className="shrink-0 pl-1">回复：</span>
-              <div className="win98-bevel-in flex min-h-8 min-w-0 flex-1 items-center px-2 text-[13px]">
-                <span className="min-w-0 break-words">{stage.draftTarget === "bbs" ? stage.draft : ""}</span>
-                {stage.draftTarget === "bbs" && <span className="win98-caret">▌</span>}
+              <div className="win98-bevel-in flex min-h-8 min-w-0 flex-1 items-center px-2 py-1 text-[13px]">
+                <span className="min-w-0 whitespace-pre-wrap break-words">{stage.draftTarget === "bbs" && <>{stage.draft}<span className="win98-caret">▌</span></>}</span>
               </div>
               <span className="win98-btn shrink-0 px-3 py-0.5" data-cursor="send-bbs">发表</span>
             </div>
@@ -672,7 +705,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
     }
     if (win === "computer") {
       return (
-        <div className="win98-bevel-in m-1 flex-1 space-y-3 overflow-y-auto p-3 text-[13px] text-black">
+        <div className="win98-bevel-in m-1 h-[calc(100%-8px)] space-y-3 overflow-y-auto p-3 text-[13px] text-black">
           {["3.5 英寸软盘 (A:)", "本地磁盘 (C:)", "本地磁盘 (D:)", "CD-ROM (E:)", "控制面板", "打印机"].map((d) => (
             <p key={d} className="flex items-center gap-2"><Icon kind="computer" size={22} />{d}</p>
           ))}
@@ -680,8 +713,29 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
       );
     }
     return (
-      <div className="win98-bevel-in m-1 flex-1 overflow-y-auto p-3 text-[13px] text-black">
-        <p>{world.recycleNote || "回收站是空的。"}</p>
+      <div className="flex h-full flex-col text-black">
+        <div className="win98-bevel-in m-1 flex min-h-0 flex-1 flex-wrap content-start gap-2 overflow-y-auto p-3 text-[13px]">
+          {stage.bin.length === 0 && <p>{world.recycleNote || "回收站是空的。"}</p>}
+          {stage.bin.map((file) => {
+            const id = `file-${file.name}`;
+            return (
+              <button
+                key={file.name}
+                type="button"
+                data-cursor={id}
+                aria-label={`打开${file.name}`}
+                className="flex w-[84px] flex-col items-center gap-1 px-0.5 py-1"
+                style={{ minHeight: 0 }}
+                onPointerDown={() => setSelectedIcon(id)}
+                onDoubleClick={() => { sfx.click(); openFile(file.name); }}
+              >
+                <Icon kind="notepad" />
+                <span className={`max-w-full break-words px-0.5 text-center text-[12px] leading-tight ${selectedIcon === id ? "bg-[#000080] text-white" : ""}`}>{file.name}</span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="px-2 pb-1 text-[11px]">{stage.bin.length} 个对象</div>
       </div>
     );
   };
@@ -716,7 +770,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
             onClick={() => { setSelectedIcon(icon.id); sfx.click(); }}
             onDoubleClick={() => openWin(icon.id)}
           >
-            <span className="win98-icon-img"><Icon kind={icon.id} /></span>
+            <span className="win98-icon-img"><Icon kind={icon.id === "recycle" && stage.bin.length > 0 ? "recycle-full" : icon.id} /></span>
             <span className="win98-icon-label px-0.5 text-center text-[11px] leading-tight">{icon.label}</span>
           </button>
         ))}
@@ -724,7 +778,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
 
       {/* windows */}
       {winOrder.map((win) => {
-        if (minimized[win]) return null;
+        if (stage.minimized.includes(win)) return null;
         const idx = stage.open.indexOf(win);
         const base = defaultPos(win, aspect);
         const pos = posOverride[win] ?? base;
@@ -754,7 +808,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
               <Icon kind={win === "work" ? "browser" : win} size={15} />
               <span className="flex-1 truncate">{winTitle(win)}</span>
               <button type="button" aria-label={`最小化${winTitle(win)}`} className="win98-btn px-1 text-[10px] leading-none text-black" style={{ minHeight: 14, height: 14, width: 16 }}
-                onPointerDown={(e) => e.stopPropagation()} onClick={() => setMinimized((m) => ({ ...m, [win]: true }))}>_</button>
+                onPointerDown={(e) => e.stopPropagation()} onClick={() => minimize(win)}>_</button>
               <button type="button" aria-label={`${isMax ? "还原" : "最大化"}${winTitle(win)}`} className="win98-btn px-1 text-[10px] leading-none text-black" style={{ minHeight: 14, height: 14, width: 16 }}
                 onPointerDown={(e) => e.stopPropagation()} onClick={() => setMaximized(isMax ? null : win)}>□</button>
               <button type="button" data-cursor={`close-${win}`} aria-label={`关闭${winTitle(win)}`} className="win98-btn px-1 text-[10px] font-bold leading-none text-black" style={{ minHeight: 14, height: 14, width: 16 }}
@@ -809,11 +863,10 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
               key={win}
               type="button"
               aria-label={`切换到${winTitle(win)}`}
-              className={`win98-btn flex min-w-0 items-center gap-1 truncate px-2 py-1 text-[12px] text-black ${front === win && !minimized[win] ? "pressed font-bold" : ""}`}
+              className={`win98-btn flex min-w-0 items-center gap-1 truncate px-2 py-1 text-[12px] text-black ${front === win && !stage.minimized.includes(win) ? "pressed font-bold" : ""}`}
               style={{ minHeight: 0 }}
               onClick={() => {
-                if (minimized[win]) { setMinimized((m) => ({ ...m, [win]: false })); bringFront(win); }
-                else if (front === win) setMinimized((m) => ({ ...m, [win]: true }));
+                if (front === win && !stage.minimized.includes(win)) minimize(win);
                 else bringFront(win);
               }}
             >
@@ -898,6 +951,9 @@ const SNIPPETS: { label: string; text: string }[] = [
   { label: "我发OICQ", text: "发送：" },
   { label: "旁白字幕", text: "旁白：" },
   { label: "打开窗口", text: "打开 克劳德" },
+  { label: "打了又删", text: "打了又删：" },
+  { label: "记事本文件", text: "记事本 新文件.txt：" },
+  { label: "放进回收站", text: "放进回收站 文件.txt|内容" },
   { label: "论坛帖子", text: "帖子 标题|正文" },
   { label: "本地作品·停留", text: "打开网页 http://127.0.0.1:5173/ 标题=我的作品 停留=15" },
   { label: "本地作品·可玩", text: "打开网页 http://127.0.0.1:5173/ 标题=我的作品 等待点击" },
@@ -1120,6 +1176,8 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
   const [countdown, setCountdown] = useState<number | null>(null);
 
   const runRef = useRef(0);
+  /** Run number of the single step in progress, or -1. */
+  const steppingRef = useRef(-1);
   const pausedRef = useRef(false);
   const speedRef = useRef(1);
   const msgIdRef = useRef(1);
@@ -1175,12 +1233,12 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
   }, [setStage, sleep, stageStore]);
 
   const ensureOpen = useCallback((win: WinId) => {
-    setStage((s) => ({ ...s, phase: s.phase === "desktop" ? s.phase : "desktop", open: [...s.open.filter((w) => w !== win), win] }));
-  }, []);
+    setStage((s) => ({ ...raise(s, win), phase: "desktop" }));
+  }, [setStage]);
 
   const execStep = useCallback(async (step: Step, run: number): Promise<boolean> => {
     const alive = () => runRef.current === run;
-    if (["claude", "me", "send", "oicq", "notepad", "bbs", "web"].includes(step.kind)) void retireCaption(run);
+    if (["claude", "me", "send", "erase", "oicq", "notepad", "bbs", "web"].includes(step.kind)) void retireCaption(run);
     switch (step.kind) {
       case "boot": {
         setStage((s) => ({ ...s, phase: "booting", open: [], camera: null, card: null }));
@@ -1214,6 +1272,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
       case "open":
         ensureOpen(step.win);
         if (step.peer) setStage((s) => ({ ...s, oicqPeer: step.peer ?? s.oicqPeer }));
+        if (step.file) setStage((s) => showNote(s, step.file ?? s.noteFile));
         sfx.click();
         return wait(550, run);
       case "close":
@@ -1233,7 +1292,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
         playNamed(step.name);
         return wait(step.name === "拨号" ? 2700 : 500, run);
       case "clear":
-        setStage((s) => ({ ...s, claudeMsgs: [], oicqMsgs: [], oicqOffline: [], posts: [], notepad: "", caption: "", camera: null, card: null }));
+        setStage((s) => ({ ...s, claudeMsgs: [], oicqMsgs: [], oicqOffline: [], posts: [], notes: {}, noteFile: "", caption: "", camera: null, card: null }));
         return wait(300, run);
       case "claude": {
         ensureOpen("claude");
@@ -1250,6 +1309,27 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
           if (!(await wait(75, run))) return false;
         }
         return wait(600, run);
+      }
+      case "erase": {
+        // Typed into the chat in front, thought better of, never sent.
+        const front = stageStore.get().open.at(-1);
+        const target = front === "claude" || front === "bbs" ? front : "oicq";
+        ensureOpen(target);
+        setStage((s) => ({ ...s, draft: "", draftTarget: target }));
+        const chars = Array.from(step.text);
+        for (let i = 1; i <= chars.length; i++) {
+          setStage((s) => ({ ...s, draft: chars.slice(0, i).join("") }));
+          if (i % 2 === 0) sfx.key();
+          if (!(await wait(95, run))) return false;
+        }
+        if (!(await wait(900, run))) return false;
+        for (let i = chars.length - 1; i >= 0; i--) {
+          setStage((s) => ({ ...s, draft: chars.slice(0, i).join("") }));
+          if (i % 2 === 0) sfx.key();
+          if (!(await wait(45, run))) return false;
+        }
+        setStage((s) => ({ ...s, draftTarget: null }));
+        return wait(400, run);
       }
       case "me":
       case "send": {
@@ -1278,7 +1358,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
         return wait(500, run);
       }
       case "oicq": {
-        setStage((s) => ({ ...s, oicqPeer: step.peer, phase: "desktop", open: [...s.open.filter((w) => w !== "oicq"), "oicq"] }));
+        setStage((s) => ({ ...raise(s, "oicq"), oicqPeer: step.peer, phase: "desktop" }));
         sfx.didi();
         const id = msgIdRef.current++;
         setStage((s) => ({ ...s, oicqMsgs: [...s.oicqMsgs, { id, from: step.peer, text: step.text, mine: false, at: clockTimeOf(s.clock), peer: step.peer }] }));
@@ -1299,17 +1379,24 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
       case "notepad": {
         ensureOpen("notepad");
         // Each 记事本 line is its own note, set off from the one before.
-        setStage((s) => (s.notepad ? { ...s, notepad: `${s.notepad.trimEnd()}\n\n` } : s));
+        const file = step.file ?? stageStore.get().noteFile;
+        const write = (edit: (text: string) => string) =>
+          setStage((s) => ({ ...s, notes: { ...s.notes, [file]: edit(s.notes[file] ?? "") } }));
+        setStage((s) => showNote(s, file));
+        write((text) => (text ? `${text.trimEnd()}\n\n` : text));
         const chars = Array.from(step.text);
         for (let i = 1; i <= chars.length; i++) {
           if (!alive()) return false;
           const ch = chars[i - 1] ?? "";
-          setStage((s) => ({ ...s, notepad: s.notepad + ch }));
+          write((text) => text + ch);
           if (i % 3 === 0) sfx.key();
           if (!(await wait(65, run))) return false;
         }
         return wait(500, run);
       }
+      case "recycle":
+        setStage((s) => ({ ...s, bin: [...s.bin.filter((f) => f.name !== step.file), { name: step.file, text: step.text }] }));
+        return true;
       case "bbs": {
         ensureOpen("bbs");
         sfx.click();
@@ -1321,9 +1408,8 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
         const closedBefore = workClosedRef.current;
         sfx.click();
         setStage((s) => ({
-          ...s,
+          ...raise(s, "work"),
           phase: "desktop",
-          open: [...s.open.filter((w) => w !== "work"), "work"],
           work: {
             url: step.url,
             title: step.title,
@@ -1392,7 +1478,9 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
         const cur = stageStore.get();
         const front = cur.open[cur.open.length - 1] ?? "claude";
         let target: CursorTarget;
-        if (step.target === "start") target = { type: "start", win: "start" };
+        if (step.file) ensureOpen("recycle");
+        if (step.file) target = { type: "file", win: step.file };
+        else if (step.target === "start") target = { type: "start", win: "start" };
         else if (step.target === "send") target = { type: "send", win: front === "oicq" || front === "bbs" ? front : "claude" };
         else if (step.target === "close") target = { type: "close", win: front };
         else if (step.target === "computer" || step.target === "recycle") target = { type: "icon", win: step.target };
@@ -1467,15 +1555,18 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
 
   const stepOnce = useCallback(async () => {
     unlockAudio();
-    if (playing) return;
+    // A second click while a step is still running would play it twice.
+    if (playing || steppingRef.current === runRef.current) return;
+    const run = ++runRef.current;
+    steppingRef.current = run;
     let session = sessionRef.current;
     if (!session || session.idx >= session.steps.length) {
       startSession();
       session = sessionRef.current;
       if (!session) return;
       await new Promise((r) => setTimeout(r, 60));
+      if (runRef.current !== run) return;
     }
-    const run = ++runRef.current;
     pausedRef.current = false;
     setPaused(false);
     setFanPaused(false);
@@ -1483,6 +1574,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
     if (!step) return;
     setProgress({ idx: session.idx + 1, total: session.steps.length });
     const ok = await execStep(step, run);
+    if (steppingRef.current === run) steppingRef.current = -1;
     if (ok) {
       session.idx++;
       if (session.idx >= session.steps.length) setFinished(true);
@@ -1595,10 +1687,11 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-black">
         {stageBox}
+        {/* On a narrow window this sits over the stage, so it hides once the take starts. */}
         <button
           type="button"
           aria-label="退出录制模式"
-          className="absolute right-3 top-3 z-[70] rounded-full bg-white/10 px-3 py-1.5 text-sm text-white/70"
+          className={`absolute right-3 top-3 z-[70] rounded-full bg-black/60 px-3 py-1.5 text-sm text-white transition-opacity ${countdown === null ? "opacity-0 hover:opacity-100 focus-visible:opacity-100" : ""}`}
           onClick={() => { setRecording(false); setCountdown(null); stopPlayback(); }}
         >
           退出录制 (Esc)
@@ -1693,7 +1786,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
               )}
               <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
                 录抖音：选 <b className="text-[var(--text)]">9:16 竖屏</b>，点「录制模式」，3 秒倒计时后自动开演，
-                用手机录屏或 OBS 录这个窗口即可。桌面图标可以双击打开，窗口能拖动，开始菜单和关机都是真的。
+                用手机录屏或 OBS 录这个窗口即可。开演后「退出录制」会隐藏，按 Esc 或点画面右上角退出。桌面图标可以双击打开，窗口能拖动，开始菜单和关机都是真的。
               </p>
               <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
                 镜头与鼠标：<code className="text-[var(--text)]">{inShowWords("镜头 OICQ", apps)}</code> 推近到窗口（字变大，关键台词用），
