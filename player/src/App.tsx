@@ -5,9 +5,11 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { api, type LoadedShow } from "./api";
 import { useMutation, useQuery, useQueryClient } from "./query";
-import { dslHelp, estimateSecs, inShowWords, parseScript, type AvatarLook, type Step, type WinId } from "./script";
+import { captionSecs, dslHelp, estimateSecs, inShowWords, parseScript, type AvatarLook, type Step, type WinId } from "./script";
 import type { World } from "./show";
-import { playNamed, setFan, setFanPaused, setMuted, sfx, unlockAudio } from "./sound";
+import {
+  loadVoices, playNamed, playVoice, setFan, setMuted, setSoundPaused, setVoiceRate, sfx, stopVoice, unlockAudio,
+} from "./sound";
 
 // 输入上限，与保存校验保持一致（标题 60 字、剧本 60000 字）。
 const FIELDS = {
@@ -1008,7 +1010,7 @@ export function App() {
 }
 
 function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
-  const { show, episodes: builtins } = loaded;
+  const { show, episodes: builtins, voices } = loaded;
   const { world } = show;
   const { apps } = world;
   const queryClient = useQueryClient();
@@ -1288,7 +1290,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
         return wait(350, run);
       case "caption":
         setStage((s) => ({ ...s, caption: step.text, captionSeq: s.captionSeq + 1, captionLeaving: false }));
-        return wait(Math.min(2800, Math.max(900, step.text.length * 85)), run);
+        return wait(captionSecs(step.text, playVoice(voices[step.text]?.url ?? "")) * 1000, run);
       case "clock":
         setStage((s) => ({ ...s, clock: step.label }));
         return wait(120, run);
@@ -1517,10 +1519,11 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
       case "end":
         return wait(400, run);
     }
-  }, [apps, ensureOpen, retireCaption, setStage, stageStore, wait, world]);
+  }, [apps, ensureOpen, retireCaption, setStage, stageStore, voices, wait, world]);
 
   const startSession = useCallback(() => {
     setFan("off");
+    stopVoice();
     const { steps } = parseScript(draftScript, apps);
     sessionRef.current = { steps, idx: 0 };
     overrunRef.current = 0;
@@ -1531,14 +1534,20 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
     return steps;
   }, [apps, draftScript, setStage, world]);
 
+  const voiceUrls = useMemo(
+    () => parsed.steps.flatMap((s) => (s.kind === "caption" ? voices[s.text]?.url ?? [] : [])),
+    [parsed.steps, voices],
+  );
+
   const play = useCallback(async () => {
     unlockAudio();
     const run = ++runRef.current;
     pausedRef.current = false;
     setPaused(false);
-    setFanPaused(false);
+    setSoundPaused(false);
     const steps = startSession();
     setPlaying(true);
+    await loadVoices(voiceUrls);
     const session = sessionRef.current;
     if (!session) return;
     while (session.idx < steps.length) {
@@ -1555,7 +1564,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
       setPlaying(false);
       setFinished(true);
     }
-  }, [execStep, startSession]);
+  }, [execStep, startSession, voiceUrls]);
 
   const stepOnce = useCallback(async () => {
     unlockAudio();
@@ -1568,12 +1577,12 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
       startSession();
       session = sessionRef.current;
       if (!session) return;
-      await new Promise((r) => setTimeout(r, 60));
+      await Promise.all([new Promise((r) => setTimeout(r, 60)), loadVoices(voiceUrls)]);
       if (runRef.current !== run) return;
     }
     pausedRef.current = false;
     setPaused(false);
-    setFanPaused(false);
+    setSoundPaused(false);
     const step = session.steps[session.idx];
     if (!step) return;
     setProgress({ idx: session.idx + 1, total: session.steps.length });
@@ -1583,33 +1592,37 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
       session.idx++;
       if (session.idx >= session.steps.length) setFinished(true);
     }
-  }, [execStep, playing, startSession]);
+  }, [execStep, playing, startSession, voiceUrls]);
 
   function stopPlayback() {
     runRef.current++;
     setFan("off");
+    stopVoice();
     setPlaying(false);
     setPaused(false);
     pausedRef.current = false;
-    setFanPaused(false);
+    setSoundPaused(false);
   }
 
   // Switching to another show unmounts this player mid-scene.
   useEffect(() => () => {
     runRef.current++;
     setFan("off");
-    setFanPaused(false);
+    stopVoice();
+    setVoiceRate(1);
+    setSoundPaused(false);
     setMuted(false);
   }, []);
 
   const togglePause = () => {
     pausedRef.current = !pausedRef.current;
     setPaused(pausedRef.current);
-    setFanPaused(pausedRef.current);
+    setSoundPaused(pausedRef.current);
   };
 
   const enterRecording = () => {
     unlockAudio();
+    void loadVoices(voiceUrls);
     setRecording(true);
     setCountdown(3);
   };
@@ -1704,7 +1717,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
     );
   }
 
-  const estSecs = Math.round(estimateSecs(parsed.steps));
+  const estSecs = Math.round(estimateSecs(parsed.steps, (text) => voices[text]?.secs ?? 0));
   const est = estSecs >= 60 ? `${Math.floor(estSecs / 60)} 分 ${String(estSecs % 60).padStart(2, "0")} 秒` : `${estSecs} 秒`;
 
   return (
@@ -1740,7 +1753,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
                   <select
                     aria-label="播放速度"
                     value={speed}
-                    onChange={(e) => { const v = Number(e.target.value); setSpeed(v); speedRef.current = v; }}
+                    onChange={(e) => { const v = Number(e.target.value); setSpeed(v); speedRef.current = v; setVoiceRate(v); }}
                     className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[var(--text)]"
                   >
                     <option value={0.5}>0.5x</option>

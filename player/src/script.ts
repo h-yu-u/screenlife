@@ -330,7 +330,12 @@ export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): Pa
 }
 
 /** Rough runtime estimate in seconds at 1x speed. Mirrors the player's pacing in App.tsx. */
-export function estimateSecs(steps: Step[]): number {
+/** How long a narration line stays up before the next step: at least until its recording ends. */
+export function captionSecs(text: string, voiceSecs = 0): number {
+  return Math.max(Math.min(2.8, Math.max(0.9, text.length * 0.085)), voiceSecs && voiceSecs + 0.15);
+}
+
+export function estimateSecs(steps: Step[], voiceSecs: (text: string) => number = () => 0): number {
   let total = 0;
   for (const s of steps) {
     switch (s.kind) {
@@ -344,7 +349,7 @@ export function estimateSecs(steps: Step[]): number {
       case "me": case "send": total += 0.85 + s.text.length * 0.095; break;
       case "erase": total += 1.3 + s.text.length * 0.14; break;
       case "oicq": total += 1.1 + s.text.length * 0.055; break;
-      case "caption": total += Math.min(2.8, Math.max(0.9, s.text.length * 0.085)); break;
+      case "caption": total += captionSecs(s.text, voiceSecs(s.text)); break;
       case "notepad": total += 0.5 + s.text.length * 0.065; break;
       case "bbs": total += Math.min(3.5, 1.2 + (s.title.length + s.body.length) * 0.045); break;
       case "web": total += 1.2 + (s.waitClick ? 10 : (s.staySecs ?? 0)); break;
@@ -393,7 +398,8 @@ OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
 风扇 小              机箱风扇声：小 / 大 / 关，一直响到改档，
                      黑屏、关机、演完会自动停
 旁白：台词           底部抖音字幕条，黑屏/蓝屏时也显示，
-                     下一句对话开始后自动淡出
+                     下一句对话开始后自动淡出；
+                     有配音时会念出来
 记事本：内容         在记事本逐字打出，\\n 换行，
                      每条指令之间自动空一行
 记事本 代价.txt：内容  写进指定的文件，每个文件各自独立；
