@@ -17,6 +17,7 @@
 //   记事本 代价.txt：内容         写进指定文件；打开 记事本 代价.txt 切到它
 //   放进回收站 代价.txt|内容      回收站里多一个文件，鼠标双击 代价.txt 打开
 //   打了又删：台词                在聊天框里打完又删掉，不发出去
+//   推演 标题|项目=61%|项目       克劳德算东西的画面，数字滚动后逐条出结果
 //   帖子 标题|正文 停留=1         论坛里出现一个新帖，停留秒数可选
 //   删帖 标题                    标题里有这几个字的帖子淡出消失；「删帖 全部」清空版面
 //   打开网页 http://127.0.0.1:5173/ 标题=我的作品 停留=15
@@ -73,6 +74,7 @@ export type Step =
   | { kind: "oicq"; peer: string; text: string }
   | { kind: "send"; text: string }
   | { kind: "erase"; text: string; staySecs: number }
+  | { kind: "calc"; title: string; rows: { label: string; value: string }[] }
   | { kind: "presence"; peer: string; online: boolean }
   | { kind: "avatar"; peer: string; look: AvatarLook }
   | { kind: "fan"; level: "off" | "low" | "high" }
@@ -294,6 +296,19 @@ export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): Pa
     m = line.match(/^发送\s*[:：]\s*(.+)$/);
     if (m) return void steps.push({ kind: "send", text: m[1] ?? "" });
 
+    m = line.match(/^推演\s+(.+)$/);
+    if (m) {
+      const [title, ...rows] = (m[1] ?? "").split("|").map((part) => part.trim());
+      return void steps.push({
+        kind: "calc",
+        title: (title ?? "").replace(/\\n/g, "\n"),
+        rows: rows.filter(Boolean).map((row) => {
+          const [label, value] = row.split(/[=＝]/);
+          return { label: (label ?? "").trim(), value: (value ?? "").trim() };
+        }),
+      });
+    }
+
     m = line.match(/^打了又删\s*[:：]\s*(.+?)(?:\s+停留[=：]?([\d.]+)秒?)?$/);
     if (m) {
       const staySecs = m[2] ? Math.min(30, Math.max(0.2, parseFloat(m[2]))) : PACE.secondThoughts;
@@ -360,6 +375,9 @@ export const PACE = {
   secondThoughts: 1.2, // 打了又删: how long the text sits there before it is deleted
   eraseChar: 0.05,
   afterErase: 0.6,
+  calcCount: 1.8, // 推演: the numbers racing up
+  calcRow: 0.75, // each result coming in
+  calcHold: 1.4,
   unpost: 1.4, // the fade, then a beat on what is left
 };
 
@@ -383,6 +401,7 @@ export function estimateSecs(steps: Step[], voiceSecs: (text: string) => number 
       case "wait": total += s.secs; break;
       case "claude": total += PACE.think + PACE.afterClaude + s.text.length * PACE.claudeChar; break;
       case "me": case "send": total += PACE.beforeSend + PACE.afterSend + s.text.length * PACE.typeChar; break;
+      case "calc": total += PACE.calcCount + s.rows.length * PACE.calcRow + PACE.calcHold; break;
       case "erase": total += s.staySecs + PACE.afterErase + s.text.length * (PACE.typeChar + PACE.eraseChar); break;
       case "oicq": total += PACE.message(s.text); break;
       case "caption": {
@@ -438,6 +457,11 @@ OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
 打了又删：台词       在最前面的聊天框里打字，停一下再全部删掉，
                      不发出去，\\n 换行
                      末尾可以写 停留=3，让字多留一会儿
+推演 已推演 1048576 种可能|劝她别出门=3%|有人陪着=61%
+                     克劳德算东西的画面：标题里四位以上的数字
+                     飞快滚上去，再逐条亮出结果；= 后面是数值，
+                     百分比会画成长条，不写 = 就打勾
+                     标题里可以用 \\n 换行
 每个联系人的聊天记录各自独立；「发送」发给当前窗口里的人
 打开 OICQ 苏晴       切到和她的聊天，再「发送」就是发给她
 头像 苏晴 女生       指定头像：男生/女生/大叔/阿姨/神秘人，

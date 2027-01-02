@@ -5,6 +5,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { api, type LoadedShow } from "./api";
 import { useMutation, useQuery, useQueryClient } from "./query";
+import { CalcPanel, type Calc } from "./CalcPanel";
 import { PACE, captionSecs, dslHelp, estimateSecs, inShowWords, parseScript, type AvatarLook, type Step, type WinId } from "./script";
 import type { World } from "./show";
 import {
@@ -21,7 +22,7 @@ const FIELDS = {
 
 /* ---------------- stage state ---------------- */
 
-interface Msg { id: number; from: string; text: string; mine: boolean; at: string; peer?: string }
+interface Msg { id: number; from: string; text: string; mine: boolean; at: string; peer?: string; calc?: Calc }
 interface Post { id: number; title: string; body: string; mine?: boolean; leaving?: boolean }
 interface WorkState { url: string; title: string; seq: number; loaded: boolean; waiting: boolean }
 type Phase = "off" | "booting" | "desktop" | "bsod" | "black";
@@ -236,7 +237,7 @@ const MsgRow = memo(function MsgRow({ msg, name, peerColor }: { msg: Msg; name: 
     <div className="stage-item-in mb-2">
       <span className={`font-bold ${msg.mine ? "text-[#008000]" : peerColor}`}>{name}</span>
       <span className="text-[#808080]"> {msg.at}</span>
-      <div className="whitespace-pre-wrap break-words">{msg.text}</div>
+      {msg.calc ? <CalcPanel calc={msg.calc} /> : <div className="whitespace-pre-wrap break-words">{msg.text}</div>}
     </div>
   );
 });
@@ -1250,7 +1251,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
 
   const execStep = useCallback(async (step: Step, run: number): Promise<boolean> => {
     const alive = () => runRef.current === run;
-    if (["claude", "me", "send", "erase", "oicq", "notepad", "bbs", "web"].includes(step.kind)) void retireCaption(run);
+    if (["claude", "me", "send", "erase", "calc", "oicq", "notepad", "bbs", "web"].includes(step.kind)) void retireCaption(run);
     switch (step.kind) {
       case "boot": {
         setStage((s) => ({ ...s, phase: "booting", open: [], camera: null, card: null }));
@@ -1330,6 +1331,21 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
           if (!(await wait(PACE.claudeChar * 1000, run))) return false;
         }
         return wait(PACE.afterClaude * 1000, run);
+      }
+      case "calc": {
+        ensureOpen("claude");
+        const id = msgIdRef.current++;
+        const { title, rows } = step;
+        const show = (ms: number): Msg => ({ id, from: apps.claude.speaker, text: "", mine: false, at: clockTimeOf(stageStore.get().clock), calc: { title, rows, ms } });
+        setStage((s) => ({ ...s, claudeMsgs: [...s.claudeMsgs, show(0)] }));
+        const end = (PACE.calcCount + rows.length * PACE.calcRow) * 1000;
+        for (let ms = 60; ms < end; ms += 60) {
+          if (!(await wait(60, run))) return false;
+          setStage((s) => ({ ...s, claudeMsgs: s.claudeMsgs.map((m) => (m.id === id ? show(ms) : m)) }));
+          if (ms % 120 === 0) sfx.key();
+        }
+        setStage((s) => ({ ...s, claudeMsgs: s.claudeMsgs.map((m) => (m.id === id ? show(end) : m)) }));
+        return wait(PACE.calcHold * 1000, run);
       }
       case "erase": {
         // Typed into the chat in front, thought better of, never sent.
