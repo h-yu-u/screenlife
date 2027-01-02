@@ -335,14 +335,34 @@ export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): Pa
   return { steps, errors };
 }
 
-/** Rough runtime estimate in seconds at 1x speed. Mirrors the player's pacing in App.tsx. */
+/** How long each beat lasts, in seconds at 1x speed. The player and the estimate below both read it. */
+export const PACE = {
+  breath: 0.5, // silence after a narration line
+  open: 0.9,
+  close: 0.5,
+  camera: 1.3, // the push-in itself
+  cameraSettle: 0.25,
+  typeChar: 0.115,
+  beforeSend: 0.5,
+  afterSend: 1.1, // the other side needs a moment before answering
+  message: (text: string) => 1.4 + text.length * 0.075,
+  think: 1,
+  claudeChar: 0.1,
+  afterClaude: 0.9,
+  secondThoughts: 1.2, // 打了又删: how long the text sits there before it is deleted
+  eraseChar: 0.05,
+  afterErase: 0.6,
+};
+
 /** How long a narration line stays up before the next step: at least until its recording ends. */
 export function captionSecs(text: string, voiceSecs = 0): number {
-  return Math.max(Math.min(2.8, Math.max(0.9, text.length * 0.085)), voiceSecs && voiceSecs + 0.15);
+  return Math.max(Math.min(2.8, Math.max(0.9, text.length * 0.085)), voiceSecs && voiceSecs + PACE.breath);
 }
 
+/** Rough runtime estimate in seconds at 1x speed. */
 export function estimateSecs(steps: Step[], voiceSecs: (text: string) => number = () => 0): number {
   let total = 0;
+  let zoomed: string | null = null; // the window the camera is on
   let spoken = 0; // when the 旁白 同时 line still being spoken ends
   for (const s of steps) {
     switch (s.kind) {
@@ -352,10 +372,10 @@ export function estimateSecs(steps: Step[], voiceSecs: (text: string) => number 
       case "shutdown": total += 1.2; break;
       case "black": total += 0.5; break;
       case "wait": total += s.secs; break;
-      case "claude": total += 1.3 + s.text.length * 0.075; break;
-      case "me": case "send": total += 0.85 + s.text.length * 0.095; break;
-      case "erase": total += 1.3 + s.text.length * 0.14; break;
-      case "oicq": total += 1.1 + s.text.length * 0.055; break;
+      case "claude": total += PACE.think + PACE.afterClaude + s.text.length * PACE.claudeChar; break;
+      case "me": case "send": total += PACE.beforeSend + PACE.afterSend + s.text.length * PACE.typeChar; break;
+      case "erase": total += PACE.secondThoughts + PACE.afterErase + s.text.length * (PACE.typeChar + PACE.eraseChar); break;
+      case "oicq": total += PACE.message(s.text); break;
       case "caption": {
         const ends = Math.max(total, spoken) + captionSecs(s.text, voiceSecs(s.text));
         total = s.over ? Math.max(total, spoken) : ends;
@@ -365,12 +385,18 @@ export function estimateSecs(steps: Step[], voiceSecs: (text: string) => number 
       case "notepad": total += 0.5 + s.text.length * 0.065; break;
       case "bbs": total += s.staySecs; break;
       case "web": total += 1.2 + (s.waitClick ? 10 : (s.staySecs ?? 0)); break;
-      case "camera": total += 1.0; break;
+      case "camera":
+        total += PACE.camera + PACE.cameraSettle;
+        zoomed = s.win;
+        break;
       case "card": total += s.staySecs + 0.45; break;
       case "mouse": total += s.mode === "move" ? 1.1 : s.mode === "click" ? 1.35 : 1.6; break;
       case "mouseHide": total += 0.2; break;
-      case "open": total += 0.55; break;
-      case "close": total += 0.35; break;
+      case "open":
+        total += zoomed && zoomed !== s.win ? PACE.camera + PACE.cameraSettle : PACE.open;
+        zoomed &&= s.win;
+        break;
+      case "close": total += PACE.close; break;
       case "sound": total += s.name === "拨号" ? 2.7 : 0.5; break;
       case "clock": total += 0.12; break;
       case "presence": total += 0.5; break;
@@ -441,6 +467,7 @@ OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
 镜头 OICQ 1.6        推得更近（倍数 1.1–2.5，可选）
 镜头 全景            拉回整个桌面（单独写「全景」也行）
                      推近后剧情照常演，旁白字幕不受影响；
+                     打开别的窗口时，镜头会自己跟过去；
                      适合关键台词、陌生人消息这种高潮处
 黑屏卡 15:06         黑屏大字时间卡，停一会儿回到桌面
 黑屏卡 2001年4月26日|CIH 病毒发作 停留=2.5

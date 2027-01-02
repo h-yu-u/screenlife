@@ -5,7 +5,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { api, type LoadedShow } from "./api";
 import { useMutation, useQuery, useQueryClient } from "./query";
-import { captionSecs, dslHelp, estimateSecs, inShowWords, parseScript, type AvatarLook, type Step, type WinId } from "./script";
+import { PACE, captionSecs, dslHelp, estimateSecs, inShowWords, parseScript, type AvatarLook, type Step, type WinId } from "./script";
 import type { World } from "./show";
 import {
   loadVoices, playNamed, playVoice, setFan, setMuted, setSoundPaused, setVoiceRate, sfx, stopVoice, unlockAudio,
@@ -114,6 +114,10 @@ const raise = (s: StageState, win: string): StageState => ({
   open: [...s.open.filter((w) => w !== win), win],
   minimized: s.minimized.filter((w) => w !== win),
 });
+
+/** A pushed-in camera moves along when another window comes to the front. */
+const follow = (s: StageState, win: string): StageState =>
+  s.camera && s.camera.win !== win ? { ...s, camera: { win, scale: null, seq: s.camera.seq + 1 } } : s;
 
 /** Switches the notepad to a file; one from the recycle bin arrives with its contents. */
 const showNote = (s: StageState, file: string): StageState => ({
@@ -576,7 +580,6 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
             {chat.map((m) => (
               <MsgRow key={m.id} msg={m} name={m.from} peerColor="text-[#0000ff]" />
             ))}
-            {chat.length === 0 && <p className="text-[#808080]">暂无消息。好友上线时会有“嘀嘀”声。</p>}
           </div>
           <div className="win98-bevel-in mx-1 mb-1 flex min-h-9 items-center px-2 py-1 text-[13px] text-black">
             <span className="min-w-0 whitespace-pre-wrap break-words">{stage.draftTarget === "oicq" ? stage.draft : ""}<span className="win98-caret">▌</span></span>
@@ -759,7 +762,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
         style={{
           transform: `translate(${cam.tx}%, ${cam.ty}%) scale(${cam.s})`,
           transformOrigin: "0 0",
-          transition: `transform ${0.95 / speed}s cubic-bezier(0.22, 0.61, 0.21, 1)`,
+          transition: `transform ${PACE.camera / speed}s cubic-bezier(0.45, 0, 0.2, 1)`,
         }}
       >
       {/* desktop icons */}
@@ -1237,12 +1240,12 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
     if (await sleep(900, run) === false) return;
     await spokenRef.current;
     setStage((s) => (current(s) ? { ...s, captionLeaving: true } : s));
-    if (await sleep(300, run) === false) return;
+    if (await sleep(450, run) === false) return;
     setStage((s) => (current(s) ? { ...s, caption: "", captionLeaving: false } : s));
   }, [setStage, sleep, stageStore]);
 
   const ensureOpen = useCallback((win: WinId) => {
-    setStage((s) => ({ ...raise(s, win), phase: "desktop" }));
+    setStage((s) => ({ ...follow(raise(s, win), win), phase: "desktop" }));
   }, [setStage]);
 
   const execStep = useCallback(async (step: Step, run: number): Promise<boolean> => {
@@ -1278,19 +1281,22 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
         return wait(2100, run);
       case "wait":
         return wait(step.secs * 1000, run);
-      case "open":
+      case "open": {
+        const { camera } = stageStore.get();
+        const pans = camera !== null && camera.win !== step.win;
         ensureOpen(step.win);
         if (step.peer) setStage((s) => ({ ...s, oicqPeer: step.peer ?? s.oicqPeer }));
         if (step.file) setStage((s) => showNote(s, step.file ?? s.noteFile));
         sfx.click();
-        return wait(550, run);
+        return wait((pans ? PACE.camera + PACE.cameraSettle : PACE.open) * 1000, run);
+      }
       case "close":
         setStage((s) => ({
           ...s,
           open: s.open.filter((w) => w !== step.win),
           camera: s.camera?.win === step.win ? null : s.camera,
         }));
-        return wait(350, run);
+        return wait(PACE.close * 1000, run);
       case "caption": {
         await spokenRef.current;
         if (!alive()) return false;
@@ -1312,7 +1318,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
       case "claude": {
         ensureOpen("claude");
         setStage((s) => ({ ...s, thinking: true }));
-        if (!(await wait(700, run))) return false;
+        if (!(await wait(PACE.think * 1000, run))) return false;
         const id = msgIdRef.current++;
         setStage((s) => ({ ...s, thinking: false, claudeMsgs: [...s.claudeMsgs, { id, from: apps.claude.speaker, text: "", mine: false, at: clockTimeOf(s.clock) }] }));
         // Array.from keeps emoji whole while typing.
@@ -1321,9 +1327,9 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
           if (!alive()) return false;
           const partial = chars.slice(0, i).join("");
           setStage((s) => ({ ...s, claudeMsgs: s.claudeMsgs.map((m) => (m.id === id ? { ...m, text: partial } : m)) }));
-          if (!(await wait(75, run))) return false;
+          if (!(await wait(PACE.claudeChar * 1000, run))) return false;
         }
-        return wait(600, run);
+        return wait(PACE.afterClaude * 1000, run);
       }
       case "erase": {
         // Typed into the chat in front, thought better of, never sent.
@@ -1335,16 +1341,16 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
         for (let i = 1; i <= chars.length; i++) {
           setStage((s) => ({ ...s, draft: chars.slice(0, i).join("") }));
           if (i % 2 === 0) sfx.key();
-          if (!(await wait(95, run))) return false;
+          if (!(await wait(PACE.typeChar * 1000, run))) return false;
         }
-        if (!(await wait(900, run))) return false;
+        if (!(await wait(PACE.secondThoughts * 1000, run))) return false;
         for (let i = chars.length - 1; i >= 0; i--) {
           setStage((s) => ({ ...s, draft: chars.slice(0, i).join("") }));
           if (i % 2 === 0) sfx.key();
-          if (!(await wait(45, run))) return false;
+          if (!(await wait(PACE.eraseChar * 1000, run))) return false;
         }
         setStage((s) => ({ ...s, draftTarget: null }));
-        return wait(400, run);
+        return wait(PACE.afterErase * 1000, run);
       }
       case "me":
       case "send": {
@@ -1357,9 +1363,9 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
           if (!alive()) return false;
           setStage((s) => ({ ...s, draft: chars.slice(0, i).join("") }));
           if (i % 2 === 0) sfx.key();
-          if (!(await wait(95, run))) return false;
+          if (!(await wait(PACE.typeChar * 1000, run))) return false;
         }
-        if (!(await wait(350, run))) return false;
+        if (!(await wait(PACE.beforeSend * 1000, run))) return false;
         sfx.send();
         const id = msgIdRef.current++;
         setStage((s) => ({
@@ -1370,14 +1376,14 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
           oicqMsgs: target === "oicq" ? [...s.oicqMsgs, { id, from: world.hero, text: step.text, mine: true, at: clockTimeOf(s.clock), peer: s.oicqPeer }] : s.oicqMsgs,
           posts: target === "bbs" ? [...s.posts, { id, title: `${world.hero} 回复：`, body: step.text, mine: true }] : s.posts,
         }));
-        return wait(500, run);
+        return wait(PACE.afterSend * 1000, run);
       }
       case "oicq": {
-        setStage((s) => ({ ...raise(s, "oicq"), oicqPeer: step.peer, phase: "desktop" }));
+        setStage((s) => ({ ...follow(raise(s, "oicq"), "oicq"), oicqPeer: step.peer, phase: "desktop" }));
         sfx.didi();
         const id = msgIdRef.current++;
         setStage((s) => ({ ...s, oicqMsgs: [...s.oicqMsgs, { id, from: step.peer, text: step.text, mine: false, at: clockTimeOf(s.clock), peer: step.peer }] }));
-        return wait(1100 + step.text.length * 55, run);
+        return wait(PACE.message(step.text) * 1000, run);
       }
       case "presence":
         setStage((s) => {
@@ -1475,7 +1481,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
           setStage((s) => ({ ...s, camera: null }));
         }
         // Let the push-in / pull-back finish before the next line lands.
-        return wait(1000, run);
+        return wait((PACE.camera + PACE.cameraSettle) * 1000, run);
       }
       case "card": {
         const seq = (stageStore.get().card?.seq ?? 0) + 1;

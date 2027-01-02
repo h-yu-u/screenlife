@@ -14,6 +14,8 @@
   speaker   现成音色，如 Uncle_Fu（低沉男声）、Dylan（年轻男声）、Serena（女声）
   style     用一句话描述语气
   tempo     语速倍数，1 是原速，不变调
+  speed     每秒最多念几个字，快了就放慢到这个速度，每句快慢一致；悬疑旁白用 4 左右，不写就不管
+  pause     句子中间的停顿最多留几秒，默认 0.35；悬疑、抒情的可以放到 0.7
   say       个别句子的读法，键是剧本原文，值是要念的字，比如把号码写成汉字
 自己录音也可以：把 mp3 放进 voice/，在 lines 里写上文件名和秒数。
 """
@@ -28,7 +30,7 @@ from pathlib import Path
 MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-"
 REF_TEXT = "她失踪二十六年了。刚刚，她上线了。警察一直在找那个陌生网友，找了二十六年。号码，零零零，幺二三幺。是我。"
 MAX_TOKENS = 320  # about 25 seconds; stops a line that fails to end
-DEFAULTS = {"speaker": "Uncle_Fu", "style": "低沉克制的旁白，语速自然。", "tempo": 1, "say": {}, "lines": {}}
+DEFAULTS = {"speaker": "Uncle_Fu", "style": "低沉克制的旁白，语速自然。", "tempo": 1, "pause": 0.35, "speed": None, "say": {}, "lines": {}}
 
 
 def narration(show: Path) -> list[str]:
@@ -42,21 +44,19 @@ def narration(show: Path) -> list[str]:
     return list(lines)
 
 
-MAX_PAUSE = 35  # hundredths of a second
-
-
-def trim(wave, rate: int):
-    """Cuts the silence around a line to a breath, and shortens long pauses inside it."""
+def trim(wave, rate: int, pause: float = 0.35):
+    """Cuts the silence around a line to a breath, and pauses inside it to `pause` seconds."""
     import numpy as np
 
+    longest = round(pause * 100)
     hop = rate // 100
     level = np.array([np.sqrt(np.mean(wave[i:i + hop] ** 2)) for i in range(0, len(wave) - hop, hop)])
     loud = np.flatnonzero(level > level.max() * 0.03)
     start, end = max(0, loud[0] - 4), min(len(level), loud[-1] + 14)
     parts = []
     for a, b in zip(loud, loud[1:]):
-        if b - a > MAX_PAUSE:
-            half = MAX_PAUSE // 2
+        if b - a > longest:
+            half = longest // 2
             parts.append(wave[start * hop:(a + half) * hop])
             start = b - half
     out = np.concatenate([*parts, wave[start * hop:end * hop]])
@@ -66,6 +66,20 @@ def trim(wave, rate: int):
     spoken = np.sqrt(np.mean(level[loud] ** 2))
     gain = min(0.13 / spoken, 0.9 / np.abs(out).max())
     return out * gain
+
+
+def slowdown(wave, rate: int, text: str, speed: float | None) -> float:
+    """Tempo that brings a line down to `speed` characters a second, pauses not counted."""
+    import numpy as np
+
+    chars = len(re.findall(r"[\u4e00-\u9fff]", text))
+    if not speed or not chars:
+        return 1
+    hop = rate // 100
+    level = np.array([np.sqrt(np.mean(wave[i:i + hop] ** 2)) for i in range(0, len(wave) - hop, hop)])
+    # Gaps under a tenth of a second belong to the words around them.
+    speaking = np.convolve(level > level.max() * 0.04, np.ones(9), "same") > 0
+    return min(1, max(0.8, speed * speaking.sum() / 100 / chars))
 
 
 def load(kind: str, models: str | None):
@@ -139,7 +153,9 @@ def main() -> None:
                 else model.generate_custom_voice(**say, speaker=data["speaker"], instruct=data["style"])
             )
             name = hashlib.sha1(line.encode()).hexdigest()[:10] + ".mp3"
-            data["lines"][line] = {"file": name, "secs": save(folder, name, trim(waves[0], rate), rate, data["tempo"])}
+            wave = trim(waves[0], rate, data["pause"])
+            tempo = data["tempo"] * slowdown(wave, rate, say["text"], data["speed"])
+            data["lines"][line] = {"file": name, "secs": save(folder, name, wave, rate, tempo)}
             print(f"{data['lines'][line]['secs']:5.2f}s  {line}", flush=True)
 
     data["lines"] = {line: data["lines"][line] for line in wanted}
