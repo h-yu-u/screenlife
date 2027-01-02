@@ -17,7 +17,11 @@ export interface LoadedShow {
   manifest: string;
   dir: string;
   episodes: EpisodeText[];
+  /** Recorded narration, by the exact text of the line. */
+  voices: Record<string, VoiceClip>;
 }
+
+export interface VoiceClip { url: string; secs: number }
 
 const REPO_RAW = "https://raw.githubusercontent.com/h-yu-u/screenlife/main";
 const SYNCED_KEY = "screenlife-player-synced";
@@ -38,6 +42,15 @@ const bundled = Object.fromEntries(
     ),
   ).map(([path, text]) => [path.replace("../../", ""), text]),
 );
+
+/** Narration recordings bundled the same way, as URLs. */
+const bundledAudio = Object.fromEntries(
+  Object.entries(
+    import.meta.glob<string>(["../../voice/*.mp3", "../../shows/**/voice/*.mp3"], { query: "?url", import: "default", eager: true }),
+  ).map(([path, url]) => [path.replace("../../", ""), url]),
+);
+
+const repoUrl = (path: string) => `${REPO_RAW}/${path.split("/").map(encodeURIComponent).join("/")}`;
 
 type Files = Record<string, string>;
 
@@ -65,6 +78,24 @@ function readIndex(text: string): { id: string; manifest: string }[] {
 
 const dirOf = (path: string) => path.replace(/[^/]*$/, "");
 
+/** Optional list of recorded narration, next to the manifest. */
+const voiceIndexOf = (manifest: string) => `${dirOf(manifest)}voice/voice.json`;
+
+function readVoices(manifest: string, files: Files): Record<string, VoiceClip> {
+  const path = voiceIndexOf(manifest);
+  const text = files[path];
+  if (!text) return {};
+  const index = parseJson(path, text);
+  const lines = isObject(index) && isObject(index.lines) ? index.lines : {};
+  const voices: Record<string, VoiceClip> = {};
+  for (const [line, clip] of Object.entries(lines)) {
+    if (!isObject(clip) || typeof clip.file !== "string" || typeof clip.secs !== "number") continue;
+    const file = dirOf(path) + clip.file;
+    voices[line] = { url: bundledAudio[file] ?? repoUrl(file), secs: clip.secs };
+  }
+  return voices;
+}
+
 /** Builds a show from its files; throws, naming the file, when one is missing or broken. */
 function buildShow(id: string, manifest: string, files: Files): { loaded: LoadedShow; warnings: string[] } {
   const need = (path: string): string => {
@@ -79,13 +110,13 @@ function buildShow(id: string, manifest: string, files: Files): { loaded: Loaded
     if (script.length > MAX_SCRIPT) throw new Error(`${dir + file} 太长了，最多 ${MAX_SCRIPT} 字。`);
     return { slug, title, script };
   });
-  return { loaded: { show, manifest, dir, episodes }, warnings };
+  return { loaded: { show, manifest, dir, episodes, voices: readVoices(manifest, files) }, warnings };
 }
 
 /** Bundled files under a show's folder, as one string, to tell whether a git pull changed them. */
 function fingerprint(manifest: string): string {
   let h = 2166136261;
-  const files = [manifest];
+  const files = [manifest, voiceIndexOf(manifest)];
   try {
     files.push(...readShow("", JSON.parse(bundled[manifest] ?? "")).show.episodes.map((e) => dirOf(manifest) + e.file));
   } catch { /* not bundled, or broken: the manifest text alone decides */ }
@@ -190,13 +221,14 @@ export const api = {
 
   /** Pulls every show from the repo. Nothing is stored unless all of them arrive intact. */
   async syncFromGithub(_args?: Record<string, never>): Promise<{ shows: LoadedShow[] }> {
-    const fetchText = async (path: string): Promise<string> => {
+    const fetchText = async (path: string, optional = false): Promise<string> => {
       let res: Response;
       try {
-        res = await fetch(`${REPO_RAW}/${path.split("/").map(encodeURIComponent).join("/")}`, { cache: "no-store" });
+        res = await fetch(repoUrl(path), { cache: "no-store" });
       } catch {
         throw new Error(`没拉到 ${path}，检查网络后再试。原来的剧本没动。`);
       }
+      if (optional && res.status === 404) return "";
       if (!res.ok) throw new Error(`没拉到 ${path}（${res.status}），同步已取消，原来的剧本没动。`);
       return res.text();
     };
@@ -207,8 +239,9 @@ export const api = {
       const files: Files = { [manifest]: await fetchText(manifest) };
       const { show } = readShow(id, parseJson(manifest, files[manifest] ?? ""));
       const paths = show.episodes.map((ep) => dirOf(manifest) + ep.file);
-      const texts = await Promise.all(paths.map(fetchText));
+      const texts = await Promise.all(paths.map((path) => fetchText(path)));
       paths.forEach((path, i) => { files[path] = texts[i] ?? ""; });
+      files[voiceIndexOf(manifest)] = await fetchText(voiceIndexOf(manifest), true);
       return { loaded: buildShow(id, manifest, files).loaded, synced: { id, manifest, files, base: fingerprint(manifest) } };
     }));
 

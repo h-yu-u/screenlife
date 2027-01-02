@@ -1,5 +1,6 @@
 {
   "shows": [
-    { "id": "claude2000", "manifest": "episodes.json" }
+    { "id": "claude2000", "manifest": "episodes.json" },
+    { "id": "online", "manifest": "shows/online/show.json" }
   ]
 }

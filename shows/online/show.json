@@ -1,0 +1,25 @@
+{
+  "series": "她还在线",
+  "world": {
+    "hero": "我",
+    "clock": "2000-12-25 22:05",
+    "apps": {
+      "claude": {
+        "greeting": "",
+        "status": "创建日期 2000-12-31 · 离线"
+      },
+      "bbs": {
+        "label": "脱机网页",
+        "title": "校园 BBS [脱机工作] - Microsoft Internet Explorer",
+        "url": "C:\\12号机\\旧网页\\bbs.htm",
+        "heading": "★ 校园 BBS ★",
+        "empty": "正在读取本机保存的网页……"
+      },
+      "browser": { "visible": false }
+    }
+  },
+  "episodes": [
+    { "slug": "ep1", "title": "第1集 · 她上线了", "file": "ep01.txt" },
+    { "slug": "ep2", "title": "第2集 · 别一个人", "file": "ep02.txt" }
+  ]
+}

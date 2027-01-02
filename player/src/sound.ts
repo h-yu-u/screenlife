@@ -8,6 +8,7 @@ let muted = false;
 export function setMuted(value: boolean) {
   muted = value;
   applyFan(0.05);
+  applyVoice();
 }
 
 function audio(): AudioContext | null {
@@ -67,7 +68,7 @@ export type FanLevel = "off" | "low" | "high";
 const FAN_GAIN: Record<FanLevel, number> = { off: 0, low: 0.05, high: 0.17 };
 let fanLevel: FanLevel = "off";
 let fanPaused = false;
-let fan: { gain: GainNode; tone: BiquadFilterNode; hum: OscillatorNode } | null = null;
+let fan: { gain: GainNode; duck: GainNode; tone: BiquadFilterNode; hum: OscillatorNode } | null = null;
 
 /** Looping PC-fan bed: filtered noise for the air, a low hum for the motor. */
 function buildFan(ac: AudioContext) {
@@ -102,10 +103,11 @@ function buildFan(ac: AudioContext) {
   gain.gain.value = 0;
   air.connect(tone).connect(gain);
   hum.connect(humGain).connect(gain);
-  gain.connect(ac.destination);
+  const duck = ac.createGain();
+  gain.connect(duck).connect(ac.destination);
   air.start();
   hum.start();
-  return { gain, tone, hum };
+  return { gain, duck, tone, hum };
 }
 
 function applyFan(glide: number) {
@@ -126,9 +128,75 @@ export function setFan(level: FanLevel) {
   applyFan(level === "off" ? 0.12 : 0.45);
 }
 
-export function setFanPaused(value: boolean) {
+function setFanPaused(value: boolean) {
   fanPaused = value;
   applyFan(0.05);
+}
+
+const VOICE_GAIN = 1;
+const voiceClips = new Map<string, AudioBuffer>();
+let voice: { source: AudioBufferSourceNode; gain: GainNode } | null = null;
+let voiceRate = 1;
+let voicePaused = false;
+
+/** Downloads and decodes recorded narration up front; a clip that fails is left silent. */
+export async function loadVoices(urls: string[]): Promise<void> {
+  const ac = audio();
+  if (!ac) return;
+  await Promise.all(urls.filter((url) => !voiceClips.has(url)).map(async (url) => {
+    try {
+      const res = await fetch(url);
+      if (res.ok) voiceClips.set(url, await ac.decodeAudioData(await res.arrayBuffer()));
+    } catch { /* the caption still shows */ }
+  }));
+}
+
+function applyVoice() {
+  if (!voice) return;
+  voice.gain.gain.value = muted ? 0 : VOICE_GAIN;
+  // A rate of 0 holds the clip where it is.
+  voice.source.playbackRate.value = voicePaused ? 0 : voiceRate;
+}
+
+/** Speaks one recorded line, cutting off the previous one. Returns its length in seconds, 0 if there is none. */
+export function playVoice(url: string): number {
+  stopVoice();
+  const ac = audio();
+  const buffer = voiceClips.get(url);
+  if (!ac || !buffer) return 0;
+  const source = ac.createBufferSource();
+  source.buffer = buffer;
+  const gain = ac.createGain();
+  source.connect(gain).connect(ac.destination);
+  voice = { source, gain };
+  applyVoice();
+  source.start(ac.currentTime);
+  // The fan drops back while someone is speaking.
+  fan?.duck.gain.setTargetAtTime(0.3, ac.currentTime, 0.08);
+  fan?.duck.gain.setTargetAtTime(1, ac.currentTime + buffer.duration, 0.3);
+  return buffer.duration;
+}
+
+export function stopVoice() {
+  if (!voice) return;
+  const ac = audio();
+  if (!ac) return;
+  voice.source.stop(ac.currentTime);
+  voice = null;
+  fan?.duck.gain.cancelScheduledValues(ac.currentTime);
+  fan?.duck.gain.setTargetAtTime(1, ac.currentTime, 0.1);
+}
+
+export function setVoiceRate(rate: number) {
+  voiceRate = rate;
+  applyVoice();
+}
+
+/** Holds everything that sounds on its own: the fan bed and the current line. */
+export function setSoundPaused(value: boolean) {
+  setFanPaused(value);
+  voicePaused = value;
+  applyVoice();
 }
 
 export const sfx = {

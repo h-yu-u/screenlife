@@ -5,9 +5,12 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { api, type LoadedShow } from "./api";
 import { useMutation, useQuery, useQueryClient } from "./query";
-import { dslHelp, estimateSecs, inShowWords, parseScript, type AvatarLook, type Step, type WinId } from "./script";
+import { CalcPanel, type Calc } from "./CalcPanel";
+import { PACE, captionSecs, dslHelp, estimateSecs, inShowWords, parseScript, type AvatarLook, type Step, type WinId } from "./script";
 import type { World } from "./show";
-import { playNamed, setFan, setFanPaused, setMuted, sfx, unlockAudio } from "./sound";
+import {
+  loadVoices, playNamed, playVoice, setFan, setMuted, setSoundPaused, setVoiceRate, sfx, stopVoice, unlockAudio,
+} from "./sound";
 
 // 输入上限，与保存校验保持一致（标题 60 字、剧本 60000 字）。
 const FIELDS = {
@@ -19,8 +22,8 @@ const FIELDS = {
 
 /* ---------------- stage state ---------------- */
 
-interface Msg { id: number; from: string; text: string; mine: boolean; at: string; peer?: string }
-interface Post { id: number; title: string; body: string; mine?: boolean }
+interface Msg { id: number; from: string; text: string; mine: boolean; at: string; peer?: string; calc?: Calc }
+interface Post { id: number; title: string; body: string; mine?: boolean; leaving?: boolean }
 interface WorkState { url: string; title: string; seq: number; loaded: boolean; waiting: boolean }
 type Phase = "off" | "booting" | "desktop" | "bsod" | "black";
 /** Camera push-in on one window; scale null = auto-fit. */
@@ -112,6 +115,10 @@ const raise = (s: StageState, win: string): StageState => ({
   open: [...s.open.filter((w) => w !== win), win],
   minimized: s.minimized.filter((w) => w !== win),
 });
+
+/** A pushed-in camera moves along when another window comes to the front. */
+const follow = (s: StageState, win: string): StageState =>
+  s.camera && s.camera.win !== win ? { ...s, camera: { win, scale: null, seq: s.camera.seq + 1 } } : s;
 
 /** Switches the notepad to a file; one from the recycle bin arrives with its contents. */
 const showNote = (s: StageState, file: string): StageState => ({
@@ -230,7 +237,7 @@ const MsgRow = memo(function MsgRow({ msg, name, peerColor }: { msg: Msg; name: 
     <div className="stage-item-in mb-2">
       <span className={`font-bold ${msg.mine ? "text-[#008000]" : peerColor}`}>{name}</span>
       <span className="text-[#808080]"> {msg.at}</span>
-      <div className="whitespace-pre-wrap break-words">{msg.text}</div>
+      {msg.calc ? <CalcPanel calc={msg.calc} /> : <div className="whitespace-pre-wrap break-words">{msg.text}</div>}
     </div>
   );
 });
@@ -317,6 +324,10 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
       workFrameRef.current?.focus({ preventScroll: true });
     }
   }, [stage.work?.waiting, stage.work?.loaded, stage.work?.seq]);
+
+  // As in Windows, the Start menu closes when another window comes to the front.
+  const frontWin = stage.open.at(-1);
+  useEffect(() => setStartOpen(false), [frontWin]);
 
   // Switching contact (or reopening OICQ) lands on the latest message at once
   // instead of scrolling through the whole history.
@@ -570,7 +581,6 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
             {chat.map((m) => (
               <MsgRow key={m.id} msg={m} name={m.from} peerColor="text-[#0000ff]" />
             ))}
-            {chat.length === 0 && <p className="text-[#808080]">暂无消息。好友上线时会有“嘀嘀”声。</p>}
           </div>
           <div className="win98-bevel-in mx-1 mb-1 flex min-h-9 items-center px-2 py-1 text-[13px] text-black">
             <span className="min-w-0 whitespace-pre-wrap break-words">{stage.draftTarget === "oicq" ? stage.draft : ""}<span className="win98-caret">▌</span></span>
@@ -606,7 +616,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
                 <p className="mb-2 border-b-2 border-[#c00] pb-1 text-center text-base font-bold text-[#c00]">{world.apps.bbs.heading}</p>
                 {stage.posts.length === 0 && <p className="text-[#808080]">{world.apps.bbs.empty}</p>}
                 {stage.posts.map((p) => (
-                  <div key={p.id} className="stage-item-in mb-3 border-b border-dashed border-[#c0c0c0] pb-2">
+                  <div key={p.id} className={`${p.leaving ? "post-leaving" : "stage-item-in"} mb-3 border-b border-dashed border-[#c0c0c0] pb-2`}>
                     <p className={`font-bold ${p.mine ? "text-[#008000]" : "text-[#000080]"}`}>{p.title}</p>
                     {p.body && <p className="mt-0.5 whitespace-pre-wrap break-words">{p.body}</p>}
                   </div>
@@ -753,7 +763,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
         style={{
           transform: `translate(${cam.tx}%, ${cam.ty}%) scale(${cam.s})`,
           transformOrigin: "0 0",
-          transition: `transform ${0.95 / speed}s cubic-bezier(0.22, 0.61, 0.21, 1)`,
+          transition: `transform ${PACE.camera / speed}s cubic-bezier(0.45, 0, 0.2, 1)`,
         }}
       >
       {/* desktop icons */}
@@ -1004,7 +1014,7 @@ export function App() {
 }
 
 function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
-  const { show, episodes: builtins } = loaded;
+  const { show, episodes: builtins, voices } = loaded;
   const { world } = show;
   const { apps } = world;
   const queryClient = useQueryClient();
@@ -1189,6 +1199,8 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
   // How far the last wait overran, repaid by the next one, so timer
   // granularity doesn't stretch every typed character.
   const overrunRef = useRef(0);
+  // Settles when the narration line being spoken over the action has ended.
+  const spokenRef = useRef<Promise<unknown>>(Promise.resolve());
 
   const resetStage = useCallback(() => {
     setStage(idleStage(world));
@@ -1227,18 +1239,19 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
     if (!caption || captionLeaving) return;
     const current = (s: StageState) => s.captionSeq === captionSeq;
     if (await sleep(900, run) === false) return;
+    await spokenRef.current;
     setStage((s) => (current(s) ? { ...s, captionLeaving: true } : s));
-    if (await sleep(300, run) === false) return;
+    if (await sleep(450, run) === false) return;
     setStage((s) => (current(s) ? { ...s, caption: "", captionLeaving: false } : s));
   }, [setStage, sleep, stageStore]);
 
   const ensureOpen = useCallback((win: WinId) => {
-    setStage((s) => ({ ...raise(s, win), phase: "desktop" }));
+    setStage((s) => ({ ...follow(raise(s, win), win), phase: "desktop" }));
   }, [setStage]);
 
   const execStep = useCallback(async (step: Step, run: number): Promise<boolean> => {
     const alive = () => runRef.current === run;
-    if (["claude", "me", "send", "erase", "oicq", "notepad", "bbs", "web"].includes(step.kind)) void retireCaption(run);
+    if (["claude", "me", "send", "erase", "calc", "oicq", "notepad", "bbs", "web"].includes(step.kind)) void retireCaption(run);
     switch (step.kind) {
       case "boot": {
         setStage((s) => ({ ...s, phase: "booting", open: [], camera: null, card: null }));
@@ -1269,22 +1282,31 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
         return wait(2100, run);
       case "wait":
         return wait(step.secs * 1000, run);
-      case "open":
+      case "open": {
+        const { camera } = stageStore.get();
+        const pans = camera !== null && camera.win !== step.win;
         ensureOpen(step.win);
         if (step.peer) setStage((s) => ({ ...s, oicqPeer: step.peer ?? s.oicqPeer }));
         if (step.file) setStage((s) => showNote(s, step.file ?? s.noteFile));
         sfx.click();
-        return wait(550, run);
+        return wait((pans ? PACE.camera + PACE.cameraSettle : PACE.open) * 1000, run);
+      }
       case "close":
         setStage((s) => ({
           ...s,
           open: s.open.filter((w) => w !== step.win),
           camera: s.camera?.win === step.win ? null : s.camera,
         }));
-        return wait(350, run);
-      case "caption":
+        return wait(PACE.close * 1000, run);
+      case "caption": {
+        await spokenRef.current;
+        if (!alive()) return false;
         setStage((s) => ({ ...s, caption: step.text, captionSeq: s.captionSeq + 1, captionLeaving: false }));
-        return wait(Math.min(2800, Math.max(900, step.text.length * 85)), run);
+        const ms = captionSecs(step.text, playVoice(voices[step.text]?.url ?? "")) * 1000;
+        if (!step.over) return wait(ms, run);
+        spokenRef.current = sleep(ms, run);
+        return true;
+      }
       case "clock":
         setStage((s) => ({ ...s, clock: step.label }));
         return wait(120, run);
@@ -1297,7 +1319,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
       case "claude": {
         ensureOpen("claude");
         setStage((s) => ({ ...s, thinking: true }));
-        if (!(await wait(700, run))) return false;
+        if (!(await wait(PACE.think * 1000, run))) return false;
         const id = msgIdRef.current++;
         setStage((s) => ({ ...s, thinking: false, claudeMsgs: [...s.claudeMsgs, { id, from: apps.claude.speaker, text: "", mine: false, at: clockTimeOf(s.clock) }] }));
         // Array.from keeps emoji whole while typing.
@@ -1306,9 +1328,24 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
           if (!alive()) return false;
           const partial = chars.slice(0, i).join("");
           setStage((s) => ({ ...s, claudeMsgs: s.claudeMsgs.map((m) => (m.id === id ? { ...m, text: partial } : m)) }));
-          if (!(await wait(75, run))) return false;
+          if (!(await wait(PACE.claudeChar * 1000, run))) return false;
         }
-        return wait(600, run);
+        return wait(PACE.afterClaude * 1000, run);
+      }
+      case "calc": {
+        ensureOpen("claude");
+        const id = msgIdRef.current++;
+        const { title, rows } = step;
+        const show = (ms: number): Msg => ({ id, from: apps.claude.speaker, text: "", mine: false, at: clockTimeOf(stageStore.get().clock), calc: { title, rows, ms } });
+        setStage((s) => ({ ...s, claudeMsgs: [...s.claudeMsgs, show(0)] }));
+        const end = (PACE.calcCount + rows.length * PACE.calcRow) * 1000;
+        for (let ms = 60; ms < end; ms += 60) {
+          if (!(await wait(60, run))) return false;
+          setStage((s) => ({ ...s, claudeMsgs: s.claudeMsgs.map((m) => (m.id === id ? show(ms) : m)) }));
+          if (ms % 120 === 0) sfx.key();
+        }
+        setStage((s) => ({ ...s, claudeMsgs: s.claudeMsgs.map((m) => (m.id === id ? show(end) : m)) }));
+        return wait(PACE.calcHold * 1000, run);
       }
       case "erase": {
         // Typed into the chat in front, thought better of, never sent.
@@ -1320,16 +1357,16 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
         for (let i = 1; i <= chars.length; i++) {
           setStage((s) => ({ ...s, draft: chars.slice(0, i).join("") }));
           if (i % 2 === 0) sfx.key();
-          if (!(await wait(95, run))) return false;
+          if (!(await wait(PACE.typeChar * 1000, run))) return false;
         }
-        if (!(await wait(900, run))) return false;
+        if (!(await wait(step.staySecs * 1000, run))) return false;
         for (let i = chars.length - 1; i >= 0; i--) {
           setStage((s) => ({ ...s, draft: chars.slice(0, i).join("") }));
           if (i % 2 === 0) sfx.key();
-          if (!(await wait(45, run))) return false;
+          if (!(await wait(PACE.eraseChar * 1000, run))) return false;
         }
         setStage((s) => ({ ...s, draftTarget: null }));
-        return wait(400, run);
+        return wait(PACE.afterErase * 1000, run);
       }
       case "me":
       case "send": {
@@ -1342,9 +1379,9 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
           if (!alive()) return false;
           setStage((s) => ({ ...s, draft: chars.slice(0, i).join("") }));
           if (i % 2 === 0) sfx.key();
-          if (!(await wait(95, run))) return false;
+          if (!(await wait(PACE.typeChar * 1000, run))) return false;
         }
-        if (!(await wait(350, run))) return false;
+        if (!(await wait(PACE.beforeSend * 1000, run))) return false;
         sfx.send();
         const id = msgIdRef.current++;
         setStage((s) => ({
@@ -1355,14 +1392,14 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
           oicqMsgs: target === "oicq" ? [...s.oicqMsgs, { id, from: world.hero, text: step.text, mine: true, at: clockTimeOf(s.clock), peer: s.oicqPeer }] : s.oicqMsgs,
           posts: target === "bbs" ? [...s.posts, { id, title: `${world.hero} 回复：`, body: step.text, mine: true }] : s.posts,
         }));
-        return wait(500, run);
+        return wait(PACE.afterSend * 1000, run);
       }
       case "oicq": {
-        setStage((s) => ({ ...raise(s, "oicq"), oicqPeer: step.peer, phase: "desktop" }));
+        setStage((s) => ({ ...follow(raise(s, "oicq"), "oicq"), oicqPeer: step.peer, phase: "desktop" }));
         sfx.didi();
         const id = msgIdRef.current++;
         setStage((s) => ({ ...s, oicqMsgs: [...s.oicqMsgs, { id, from: step.peer, text: step.text, mine: false, at: clockTimeOf(s.clock), peer: step.peer }] }));
-        return wait(1100 + step.text.length * 55, run);
+        return wait(PACE.message(step.text) * 1000, run);
       }
       case "presence":
         setStage((s) => {
@@ -1402,7 +1439,16 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
         sfx.click();
         const id = msgIdRef.current++;
         setStage((s) => ({ ...s, posts: [...s.posts, { id, title: step.title, body: step.body }] }));
-        return wait(Math.min(3500, 1200 + (step.title.length + step.body.length) * 45), run);
+        return wait(step.staySecs * 1000, run);
+      }
+      case "unpost": {
+        ensureOpen("bbs");
+        const hit = (p: Post) => p.title.includes(step.title);
+        setStage((s) => ({ ...s, posts: s.posts.map((p) => (hit(p) ? { ...p, leaving: true } : p)) }));
+        // Matches the .post-leaving fade.
+        if (!(await wait(700, run))) return false;
+        setStage((s) => ({ ...s, posts: s.posts.filter((p) => !p.leaving) }));
+        return wait(PACE.unpost * 1000 - 700, run);
       }
       case "web": {
         const closedBefore = workClosedRef.current;
@@ -1460,7 +1506,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
           setStage((s) => ({ ...s, camera: null }));
         }
         // Let the push-in / pull-back finish before the next line lands.
-        return wait(1000, run);
+        return wait((PACE.camera + PACE.cameraSettle) * 1000, run);
       }
       case "card": {
         const seq = (stageStore.get().card?.seq ?? 0) + 1;
@@ -1513,10 +1559,11 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
       case "end":
         return wait(400, run);
     }
-  }, [apps, ensureOpen, retireCaption, setStage, stageStore, wait, world]);
+  }, [apps, ensureOpen, retireCaption, setStage, stageStore, voices, wait, world]);
 
   const startSession = useCallback(() => {
     setFan("off");
+    stopVoice();
     const { steps } = parseScript(draftScript, apps);
     sessionRef.current = { steps, idx: 0 };
     overrunRef.current = 0;
@@ -1527,14 +1574,20 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
     return steps;
   }, [apps, draftScript, setStage, world]);
 
+  const voiceUrls = useMemo(
+    () => parsed.steps.flatMap((s) => (s.kind === "caption" ? voices[s.text]?.url ?? [] : [])),
+    [parsed.steps, voices],
+  );
+
   const play = useCallback(async () => {
     unlockAudio();
     const run = ++runRef.current;
     pausedRef.current = false;
     setPaused(false);
-    setFanPaused(false);
+    setSoundPaused(false);
     const steps = startSession();
     setPlaying(true);
+    await loadVoices(voiceUrls);
     const session = sessionRef.current;
     if (!session) return;
     while (session.idx < steps.length) {
@@ -1551,7 +1604,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
       setPlaying(false);
       setFinished(true);
     }
-  }, [execStep, startSession]);
+  }, [execStep, startSession, voiceUrls]);
 
   const stepOnce = useCallback(async () => {
     unlockAudio();
@@ -1564,12 +1617,12 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
       startSession();
       session = sessionRef.current;
       if (!session) return;
-      await new Promise((r) => setTimeout(r, 60));
+      await Promise.all([new Promise((r) => setTimeout(r, 60)), loadVoices(voiceUrls)]);
       if (runRef.current !== run) return;
     }
     pausedRef.current = false;
     setPaused(false);
-    setFanPaused(false);
+    setSoundPaused(false);
     const step = session.steps[session.idx];
     if (!step) return;
     setProgress({ idx: session.idx + 1, total: session.steps.length });
@@ -1579,33 +1632,37 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
       session.idx++;
       if (session.idx >= session.steps.length) setFinished(true);
     }
-  }, [execStep, playing, startSession]);
+  }, [execStep, playing, startSession, voiceUrls]);
 
   function stopPlayback() {
     runRef.current++;
     setFan("off");
+    stopVoice();
     setPlaying(false);
     setPaused(false);
     pausedRef.current = false;
-    setFanPaused(false);
+    setSoundPaused(false);
   }
 
   // Switching to another show unmounts this player mid-scene.
   useEffect(() => () => {
     runRef.current++;
     setFan("off");
-    setFanPaused(false);
+    stopVoice();
+    setVoiceRate(1);
+    setSoundPaused(false);
     setMuted(false);
   }, []);
 
   const togglePause = () => {
     pausedRef.current = !pausedRef.current;
     setPaused(pausedRef.current);
-    setFanPaused(pausedRef.current);
+    setSoundPaused(pausedRef.current);
   };
 
   const enterRecording = () => {
     unlockAudio();
+    void loadVoices(voiceUrls);
     setRecording(true);
     setCountdown(3);
   };
@@ -1700,7 +1757,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
     );
   }
 
-  const estSecs = Math.round(estimateSecs(parsed.steps));
+  const estSecs = Math.round(estimateSecs(parsed.steps, (text) => voices[text]?.secs ?? 0));
   const est = estSecs >= 60 ? `${Math.floor(estSecs / 60)} 分 ${String(estSecs % 60).padStart(2, "0")} 秒` : `${estSecs} 秒`;
 
   return (
@@ -1736,7 +1793,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
                   <select
                     aria-label="播放速度"
                     value={speed}
-                    onChange={(e) => { const v = Number(e.target.value); setSpeed(v); speedRef.current = v; }}
+                    onChange={(e) => { const v = Number(e.target.value); setSpeed(v); speedRef.current = v; setVoiceRate(v); }}
                     className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[var(--text)]"
                   >
                     <option value={0.5}>0.5x</option>

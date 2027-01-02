@@ -29,8 +29,10 @@
 shows.json             所有剧的清单，播放器先读它
 episodes.json          本剧的设定（主角名、软件名等）和剧集清单
 shows/                 其他剧，每部一个文件夹；shows/example/ 是可复制的示例
+shows/online/          《她还在线》：整季重做的新剧，目前有第 1 集
 scripts/ep01.txt …     每集一个剧本文件，一行一条中文指令
 player/                播放器界面（仿 2000 桌面），本机 npm run dev 直接跑
+tools/voice.py         给旁白生成配音
 docs/script-dsl.md     剧本语法说明
 docs/新剧指南.md        怎么用同一个播放器拍另一部剧
 docs/创作与发布规范.md  钩子套路、时长、录制与发布约定

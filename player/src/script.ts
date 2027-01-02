@@ -12,11 +12,14 @@
 //   上线 老爸 / 下线 苏晴          头像变亮 / 变灰
 //   风扇 小|大|关                 机箱风扇声，一直响到改档；黑屏、关机、演完自动停
 //   旁白：台词                    底部抖音字幕条
+//   旁白 同时：台词               边念边往下演，不等念完
 //   记事本：内容                  在记事本里逐字打出（\n 换行）
 //   记事本 代价.txt：内容         写进指定文件；打开 记事本 代价.txt 切到它
 //   放进回收站 代价.txt|内容      回收站里多一个文件，鼠标双击 代价.txt 打开
 //   打了又删：台词                在聊天框里打完又删掉，不发出去
-//   帖子 标题|正文                论坛里出现一个新帖
+//   推演 标题|项目=61%|项目       克劳德算东西的画面，数字滚动后逐条出结果
+//   帖子 标题|正文 停留=1         论坛里出现一个新帖，停留秒数可选
+//   删帖 标题                    标题里有这几个字的帖子淡出消失；「删帖 全部」清空版面
 //   打开网页 http://127.0.0.1:5173/ 标题=我的作品 停留=15
 //                                在 IE 窗口里嵌入本地作品（只支持 127.0.0.1），
 //                                停留 N 秒后自动关窗；写「等待点击」则停住，
@@ -70,14 +73,17 @@ export type Step =
   | { kind: "me"; text: string }
   | { kind: "oicq"; peer: string; text: string }
   | { kind: "send"; text: string }
-  | { kind: "erase"; text: string }
+  | { kind: "erase"; text: string; staySecs: number }
+  | { kind: "calc"; title: string; rows: { label: string; value: string }[] }
   | { kind: "presence"; peer: string; online: boolean }
   | { kind: "avatar"; peer: string; look: AvatarLook }
   | { kind: "fan"; level: "off" | "low" | "high" }
-  | { kind: "caption"; text: string }
+  // over: the script carries on while this line is still being spoken.
+  | { kind: "caption"; text: string; over?: boolean }
   | { kind: "notepad"; text: string; file?: string }
   | { kind: "recycle"; file: string; text: string }
-  | { kind: "bbs"; title: string; body: string }
+  | { kind: "bbs"; title: string; body: string; staySecs: number }
+  | { kind: "unpost"; title: string } // "" takes every post down
   | { kind: "web"; url: string; title: string; staySecs: number | null; waitClick: boolean }
   | { kind: "camera"; win: WinId | null; scale: number | null }
   | { kind: "card"; title: string; sub: string; staySecs: number }
@@ -290,19 +296,42 @@ export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): Pa
     m = line.match(/^发送\s*[:：]\s*(.+)$/);
     if (m) return void steps.push({ kind: "send", text: m[1] ?? "" });
 
-    m = line.match(/^打了又删\s*[:：]\s*(.+)$/);
-    if (m) return void steps.push({ kind: "erase", text: (m[1] ?? "").replace(/\\n/g, "\n") });
+    m = line.match(/^推演\s+(.+)$/);
+    if (m) {
+      const [title, ...rows] = (m[1] ?? "").split("|").map((part) => part.trim());
+      return void steps.push({
+        kind: "calc",
+        title: (title ?? "").replace(/\\n/g, "\n"),
+        rows: rows.filter(Boolean).map((row) => {
+          const [label, value] = row.split(/[=＝]/);
+          return { label: (label ?? "").trim(), value: (value ?? "").trim() };
+        }),
+      });
+    }
 
-    m = line.match(/^(?:旁白|字幕)\s*[:：]\s*(.+)$/);
-    if (m) return void steps.push({ kind: "caption", text: m[1] ?? "" });
+    m = line.match(/^打了又删\s*[:：]\s*(.+?)(?:\s+停留[=：]?([\d.]+)秒?)?$/);
+    if (m) {
+      const staySecs = m[2] ? Math.min(30, Math.max(0.2, parseFloat(m[2]))) : PACE.secondThoughts;
+      return void steps.push({ kind: "erase", text: (m[1] ?? "").replace(/\\n/g, "\n"), staySecs });
+    }
+
+    m = line.match(/^(?:旁白|字幕)(\s*同时)?\s*[:：]\s*(.+)$/);
+    if (m) return void steps.push({ kind: "caption", text: m[2] ?? "", ...(m[1] ? { over: true } : {}) });
 
     m = line.match(notepadLine);
     if (m) return void steps.push({ kind: "notepad", text: (m[2] ?? "").replace(/\\n/g, "\n"), ...(m[1] ? { file: m[1] } : {}) });
 
-    m = line.match(/^帖子\s+(.+)$/);
+    m = line.match(/^删帖\s+(.+)$/);
+    if (m) return void steps.push({ kind: "unpost", title: m[1] === "全部" ? "" : m[1] ?? "" });
+
+    m = line.match(/^帖子\s+(.+?)(?:\s+停留[=：]?([\d.]+)秒?)?$/);
     if (m) {
       const [title, ...rest] = (m[1] ?? "").split("|");
-      return void steps.push({ kind: "bbs", title: (title ?? "").trim(), body: rest.join("|").trim() });
+      const post = { title: (title ?? "").trim(), body: rest.join("|").trim() };
+      const staySecs = m[2]
+        ? Math.min(30, Math.max(0.2, parseFloat(m[2])))
+        : Math.min(3.5, 1.2 + (post.title.length + post.body.length) * 0.045);
+      return void steps.push({ kind: "bbs", ...post, staySecs });
     }
 
     m = line.match(/^音效\s*(\S+)$/);
@@ -329,9 +358,39 @@ export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): Pa
   return { steps, errors };
 }
 
-/** Rough runtime estimate in seconds at 1x speed. Mirrors the player's pacing in App.tsx. */
-export function estimateSecs(steps: Step[]): number {
+/** How long each beat lasts, in seconds at 1x speed. The player and the estimate below both read it. */
+export const PACE = {
+  breath: 0.5, // silence after a narration line
+  open: 0.9,
+  close: 0.5,
+  camera: 1.3, // the push-in itself
+  cameraSettle: 0.25,
+  typeChar: 0.115,
+  beforeSend: 0.5,
+  afterSend: 1.1, // the other side needs a moment before answering
+  message: (text: string) => 1.4 + text.length * 0.075,
+  think: 1,
+  claudeChar: 0.1,
+  afterClaude: 0.9,
+  secondThoughts: 1.2, // 打了又删: how long the text sits there before it is deleted
+  eraseChar: 0.05,
+  afterErase: 0.6,
+  calcCount: 1.8, // 推演: the numbers racing up
+  calcRow: 0.75, // each result coming in
+  calcHold: 1.4,
+  unpost: 1.4, // the fade, then a beat on what is left
+};
+
+/** How long a narration line stays up before the next step: at least until its recording ends. */
+export function captionSecs(text: string, voiceSecs = 0): number {
+  return Math.max(Math.min(2.8, Math.max(0.9, text.length * 0.085)), voiceSecs && voiceSecs + PACE.breath);
+}
+
+/** Rough runtime estimate in seconds at 1x speed. */
+export function estimateSecs(steps: Step[], voiceSecs: (text: string) => number = () => 0): number {
   let total = 0;
+  let zoomed: string | null = null; // the window the camera is on
+  let spoken = 0; // when the 旁白 同时 line still being spoken ends
   for (const s of steps) {
     switch (s.kind) {
       case "boot": total += 2.6; break;
@@ -340,20 +399,33 @@ export function estimateSecs(steps: Step[]): number {
       case "shutdown": total += 1.2; break;
       case "black": total += 0.5; break;
       case "wait": total += s.secs; break;
-      case "claude": total += 1.3 + s.text.length * 0.075; break;
-      case "me": case "send": total += 0.85 + s.text.length * 0.095; break;
-      case "erase": total += 1.3 + s.text.length * 0.14; break;
-      case "oicq": total += 1.1 + s.text.length * 0.055; break;
-      case "caption": total += Math.min(2.8, Math.max(0.9, s.text.length * 0.085)); break;
+      case "claude": total += PACE.think + PACE.afterClaude + s.text.length * PACE.claudeChar; break;
+      case "me": case "send": total += PACE.beforeSend + PACE.afterSend + s.text.length * PACE.typeChar; break;
+      case "calc": total += PACE.calcCount + s.rows.length * PACE.calcRow + PACE.calcHold; break;
+      case "erase": total += s.staySecs + PACE.afterErase + s.text.length * (PACE.typeChar + PACE.eraseChar); break;
+      case "oicq": total += PACE.message(s.text); break;
+      case "caption": {
+        const ends = Math.max(total, spoken) + captionSecs(s.text, voiceSecs(s.text));
+        total = s.over ? Math.max(total, spoken) : ends;
+        spoken = ends;
+        break;
+      }
       case "notepad": total += 0.5 + s.text.length * 0.065; break;
-      case "bbs": total += Math.min(3.5, 1.2 + (s.title.length + s.body.length) * 0.045); break;
+      case "bbs": total += s.staySecs; break;
+      case "unpost": total += PACE.unpost; break;
       case "web": total += 1.2 + (s.waitClick ? 10 : (s.staySecs ?? 0)); break;
-      case "camera": total += 1.0; break;
+      case "camera":
+        total += PACE.camera + PACE.cameraSettle;
+        zoomed = s.win;
+        break;
       case "card": total += s.staySecs + 0.45; break;
       case "mouse": total += s.mode === "move" ? 1.1 : s.mode === "click" ? 1.35 : 1.6; break;
       case "mouseHide": total += 0.2; break;
-      case "open": total += 0.55; break;
-      case "close": total += 0.35; break;
+      case "open":
+        total += zoomed && zoomed !== s.win ? PACE.camera + PACE.cameraSettle : PACE.open;
+        zoomed &&= s.win;
+        break;
+      case "close": total += PACE.close; break;
       case "sound": total += s.name === "拨号" ? 2.7 : 0.5; break;
       case "clock": total += 0.12; break;
       case "presence": total += 0.5; break;
@@ -384,6 +456,12 @@ OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
                      论坛窗口在最前面时，改为在论坛回帖
 打了又删：台词       在最前面的聊天框里打字，停一下再全部删掉，
                      不发出去，\\n 换行
+                     末尾可以写 停留=3，让字多留一会儿
+推演 已推演 1048576 种可能|劝她别出门=3%|有人陪着=61%
+                     克劳德算东西的画面：标题里四位以上的数字
+                     飞快滚上去，再逐条亮出结果；= 后面是数值，
+                     百分比会画成长条，不写 = 就打勾
+                     标题里可以用 \\n 换行
 每个联系人的聊天记录各自独立；「发送」发给当前窗口里的人
 打开 OICQ 苏晴       切到和她的聊天，再「发送」就是发给她
 头像 苏晴 女生       指定头像：男生/女生/大叔/阿姨/神秘人，
@@ -393,7 +471,10 @@ OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
 风扇 小              机箱风扇声：小 / 大 / 关，一直响到改档，
                      黑屏、关机、演完会自动停
 旁白：台词           底部抖音字幕条，黑屏/蓝屏时也显示，
-                     下一句对话开始后自动淡出
+                     下一句对话开始后自动淡出；
+                     有配音时会念出来
+旁白 同时：台词      边念边往下演，不等念完；
+                     念完之前不会开始下一句旁白
 记事本：内容         在记事本逐字打出，\\n 换行，
                      每条指令之间自动空一行
 记事本 代价.txt：内容  写进指定的文件，每个文件各自独立；
@@ -403,7 +484,10 @@ OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
                      回收站图标变满，里面多一个能打开的文件；
                      「打开 / 关闭 / 镜头 回收站」也能用
 鼠标双击 代价.txt    在回收站里双击打开这个文件
-帖子 标题|正文       论坛里出现新帖
+帖子 标题|正文       论坛里出现新帖，末尾可以写 停留=1，
+                     不写按字数自动停 1.2–3.5 秒
+删帖 寻人            标题里有这几个字的帖子淡出消失，
+                     「删帖 全部」清空版面
 打开网页 http://127.0.0.1:5173/ 标题=我的作品 停留=15
                      在 IE 窗口里展示你本地跑的网页/游戏，
                      停留 15 秒后自动关窗、剧情继续
@@ -420,6 +504,7 @@ OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
 镜头 OICQ 1.6        推得更近（倍数 1.1–2.5，可选）
 镜头 全景            拉回整个桌面（单独写「全景」也行）
                      推近后剧情照常演，旁白字幕不受影响；
+                     打开别的窗口时，镜头会自己跟过去；
                      适合关键台词、陌生人消息这种高潮处
 黑屏卡 15:06         黑屏大字时间卡，停一会儿回到桌面
 黑屏卡 2001年4月26日|CIH 病毒发作 停留=2.5

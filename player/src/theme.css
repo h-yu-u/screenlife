@@ -120,21 +120,21 @@
   to { transform: scale(1); opacity: 1; }
 }
 .win98-window {
-  animation: win98-pop 0.14s ease-out;
+  animation: win98-pop 0.24s ease-out;
 }
 @keyframes caption-in {
   from { transform: translateY(6px); opacity: 0; }
   to { transform: translateY(0); opacity: 1; }
 }
 .caption-in {
-  animation: caption-in 0.25s ease-out;
+  animation: caption-in 0.4s ease-out;
 }
 @keyframes caption-out {
   from { opacity: 1; }
   to { opacity: 0; }
 }
 .caption-leaving {
-  animation: caption-out 0.25s ease-in forwards;
+  animation: caption-out 0.4s ease-in forwards;
 }
 /* desktop / shutdown screen fading up from black */
 @keyframes scene-in {
@@ -142,7 +142,7 @@
   to { opacity: 1; }
 }
 .scene-in {
-  animation: scene-in 0.3s ease-out;
+  animation: scene-in 0.5s ease-out;
 }
 /* new chat message or forum post */
 @keyframes stage-item-in {
@@ -150,9 +150,14 @@
   to { transform: translateY(0); opacity: 1; }
 }
 .stage-item-in {
-  animation: stage-item-in 0.18s ease-out;
+  animation: stage-item-in 0.32s ease-out;
+}
+/* a forum post taken down */
+.post-leaving {
+  animation: caption-out 0.7s ease-in forwards;
 }
 .douyin-caption {
+  text-wrap: balance;
   text-shadow:
     2px 0 0 #000, -2px 0 0 #000, 0 2px 0 #000, 0 -2px 0 #000,
     1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000,
