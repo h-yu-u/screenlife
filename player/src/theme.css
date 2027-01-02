@@ -152,7 +152,12 @@
 .stage-item-in {
   animation: stage-item-in 0.32s ease-out;
 }
+/* a forum post taken down */
+.post-leaving {
+  animation: caption-out 0.7s ease-in forwards;
+}
 .douyin-caption {
+  text-wrap: balance;
   text-shadow:
     2px 0 0 #000, -2px 0 0 #000, 0 2px 0 #000, 0 -2px 0 #000,
     1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000,

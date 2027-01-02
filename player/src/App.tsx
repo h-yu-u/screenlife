@@ -22,7 +22,7 @@ const FIELDS = {
 /* ---------------- stage state ---------------- */
 
 interface Msg { id: number; from: string; text: string; mine: boolean; at: string; peer?: string }
-interface Post { id: number; title: string; body: string; mine?: boolean }
+interface Post { id: number; title: string; body: string; mine?: boolean; leaving?: boolean }
 interface WorkState { url: string; title: string; seq: number; loaded: boolean; waiting: boolean }
 type Phase = "off" | "booting" | "desktop" | "bsod" | "black";
 /** Camera push-in on one window; scale null = auto-fit. */
@@ -615,7 +615,7 @@ function Desktop({ world, stage, aspect, showCaption, speed, onStage, onCloseWin
                 <p className="mb-2 border-b-2 border-[#c00] pb-1 text-center text-base font-bold text-[#c00]">{world.apps.bbs.heading}</p>
                 {stage.posts.length === 0 && <p className="text-[#808080]">{world.apps.bbs.empty}</p>}
                 {stage.posts.map((p) => (
-                  <div key={p.id} className="stage-item-in mb-3 border-b border-dashed border-[#c0c0c0] pb-2">
+                  <div key={p.id} className={`${p.leaving ? "post-leaving" : "stage-item-in"} mb-3 border-b border-dashed border-[#c0c0c0] pb-2`}>
                     <p className={`font-bold ${p.mine ? "text-[#008000]" : "text-[#000080]"}`}>{p.title}</p>
                     {p.body && <p className="mt-0.5 whitespace-pre-wrap break-words">{p.body}</p>}
                   </div>
@@ -1343,7 +1343,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
           if (i % 2 === 0) sfx.key();
           if (!(await wait(PACE.typeChar * 1000, run))) return false;
         }
-        if (!(await wait(PACE.secondThoughts * 1000, run))) return false;
+        if (!(await wait(step.staySecs * 1000, run))) return false;
         for (let i = chars.length - 1; i >= 0; i--) {
           setStage((s) => ({ ...s, draft: chars.slice(0, i).join("") }));
           if (i % 2 === 0) sfx.key();
@@ -1424,6 +1424,15 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
         const id = msgIdRef.current++;
         setStage((s) => ({ ...s, posts: [...s.posts, { id, title: step.title, body: step.body }] }));
         return wait(step.staySecs * 1000, run);
+      }
+      case "unpost": {
+        ensureOpen("bbs");
+        const hit = (p: Post) => p.title.includes(step.title);
+        setStage((s) => ({ ...s, posts: s.posts.map((p) => (hit(p) ? { ...p, leaving: true } : p)) }));
+        // Matches the .post-leaving fade.
+        if (!(await wait(700, run))) return false;
+        setStage((s) => ({ ...s, posts: s.posts.filter((p) => !p.leaving) }));
+        return wait(PACE.unpost * 1000 - 700, run);
       }
       case "web": {
         const closedBefore = workClosedRef.current;

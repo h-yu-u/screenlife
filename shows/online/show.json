@@ -19,6 +19,7 @@
     }
   },
   "episodes": [
-    { "slug": "ep1", "title": "第1集 · 她上线了", "file": "ep01.txt" }
+    { "slug": "ep1", "title": "第1集 · 她上线了", "file": "ep01.txt" },
+    { "slug": "ep2", "title": "第2集 · 别一个人", "file": "ep02.txt" }
   ]
 }

@@ -18,6 +18,7 @@
 //   放进回收站 代价.txt|内容      回收站里多一个文件，鼠标双击 代价.txt 打开
 //   打了又删：台词                在聊天框里打完又删掉，不发出去
 //   帖子 标题|正文 停留=1         论坛里出现一个新帖，停留秒数可选
+//   删帖 标题                    标题里有这几个字的帖子淡出消失；「删帖 全部」清空版面
 //   打开网页 http://127.0.0.1:5173/ 标题=我的作品 停留=15
 //                                在 IE 窗口里嵌入本地作品（只支持 127.0.0.1），
 //                                停留 N 秒后自动关窗；写「等待点击」则停住，
@@ -71,7 +72,7 @@ export type Step =
   | { kind: "me"; text: string }
   | { kind: "oicq"; peer: string; text: string }
   | { kind: "send"; text: string }
-  | { kind: "erase"; text: string }
+  | { kind: "erase"; text: string; staySecs: number }
   | { kind: "presence"; peer: string; online: boolean }
   | { kind: "avatar"; peer: string; look: AvatarLook }
   | { kind: "fan"; level: "off" | "low" | "high" }
@@ -80,6 +81,7 @@ export type Step =
   | { kind: "notepad"; text: string; file?: string }
   | { kind: "recycle"; file: string; text: string }
   | { kind: "bbs"; title: string; body: string; staySecs: number }
+  | { kind: "unpost"; title: string } // "" takes every post down
   | { kind: "web"; url: string; title: string; staySecs: number | null; waitClick: boolean }
   | { kind: "camera"; win: WinId | null; scale: number | null }
   | { kind: "card"; title: string; sub: string; staySecs: number }
@@ -292,14 +294,20 @@ export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): Pa
     m = line.match(/^发送\s*[:：]\s*(.+)$/);
     if (m) return void steps.push({ kind: "send", text: m[1] ?? "" });
 
-    m = line.match(/^打了又删\s*[:：]\s*(.+)$/);
-    if (m) return void steps.push({ kind: "erase", text: (m[1] ?? "").replace(/\\n/g, "\n") });
+    m = line.match(/^打了又删\s*[:：]\s*(.+?)(?:\s+停留[=：]?([\d.]+)秒?)?$/);
+    if (m) {
+      const staySecs = m[2] ? Math.min(30, Math.max(0.2, parseFloat(m[2]))) : PACE.secondThoughts;
+      return void steps.push({ kind: "erase", text: (m[1] ?? "").replace(/\\n/g, "\n"), staySecs });
+    }
 
     m = line.match(/^(?:旁白|字幕)(\s*同时)?\s*[:：]\s*(.+)$/);
     if (m) return void steps.push({ kind: "caption", text: m[2] ?? "", ...(m[1] ? { over: true } : {}) });
 
     m = line.match(notepadLine);
     if (m) return void steps.push({ kind: "notepad", text: (m[2] ?? "").replace(/\\n/g, "\n"), ...(m[1] ? { file: m[1] } : {}) });
+
+    m = line.match(/^删帖\s+(.+)$/);
+    if (m) return void steps.push({ kind: "unpost", title: m[1] === "全部" ? "" : m[1] ?? "" });
 
     m = line.match(/^帖子\s+(.+?)(?:\s+停留[=：]?([\d.]+)秒?)?$/);
     if (m) {
@@ -352,6 +360,7 @@ export const PACE = {
   secondThoughts: 1.2, // 打了又删: how long the text sits there before it is deleted
   eraseChar: 0.05,
   afterErase: 0.6,
+  unpost: 1.4, // the fade, then a beat on what is left
 };
 
 /** How long a narration line stays up before the next step: at least until its recording ends. */
@@ -374,7 +383,7 @@ export function estimateSecs(steps: Step[], voiceSecs: (text: string) => number 
       case "wait": total += s.secs; break;
       case "claude": total += PACE.think + PACE.afterClaude + s.text.length * PACE.claudeChar; break;
       case "me": case "send": total += PACE.beforeSend + PACE.afterSend + s.text.length * PACE.typeChar; break;
-      case "erase": total += PACE.secondThoughts + PACE.afterErase + s.text.length * (PACE.typeChar + PACE.eraseChar); break;
+      case "erase": total += s.staySecs + PACE.afterErase + s.text.length * (PACE.typeChar + PACE.eraseChar); break;
       case "oicq": total += PACE.message(s.text); break;
       case "caption": {
         const ends = Math.max(total, spoken) + captionSecs(s.text, voiceSecs(s.text));
@@ -384,6 +393,7 @@ export function estimateSecs(steps: Step[], voiceSecs: (text: string) => number 
       }
       case "notepad": total += 0.5 + s.text.length * 0.065; break;
       case "bbs": total += s.staySecs; break;
+      case "unpost": total += PACE.unpost; break;
       case "web": total += 1.2 + (s.waitClick ? 10 : (s.staySecs ?? 0)); break;
       case "camera":
         total += PACE.camera + PACE.cameraSettle;
@@ -427,6 +437,7 @@ OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
                      论坛窗口在最前面时，改为在论坛回帖
 打了又删：台词       在最前面的聊天框里打字，停一下再全部删掉，
                      不发出去，\\n 换行
+                     末尾可以写 停留=3，让字多留一会儿
 每个联系人的聊天记录各自独立；「发送」发给当前窗口里的人
 打开 OICQ 苏晴       切到和她的聊天，再「发送」就是发给她
 头像 苏晴 女生       指定头像：男生/女生/大叔/阿姨/神秘人，
@@ -451,6 +462,8 @@ OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
 鼠标双击 代价.txt    在回收站里双击打开这个文件
 帖子 标题|正文       论坛里出现新帖，末尾可以写 停留=1，
                      不写按字数自动停 1.2–3.5 秒
+删帖 寻人            标题里有这几个字的帖子淡出消失，
+                     「删帖 全部」清空版面
 打开网页 http://127.0.0.1:5173/ 标题=我的作品 停留=15
                      在 IE 窗口里展示你本地跑的网页/游戏，
                      停留 15 秒后自动关窗、剧情继续
