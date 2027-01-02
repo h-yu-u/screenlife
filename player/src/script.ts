@@ -12,11 +12,12 @@
 //   上线 老爸 / 下线 苏晴          头像变亮 / 变灰
 //   风扇 小|大|关                 机箱风扇声，一直响到改档；黑屏、关机、演完自动停
 //   旁白：台词                    底部抖音字幕条
+//   旁白 同时：台词               边念边往下演，不等念完
 //   记事本：内容                  在记事本里逐字打出（\n 换行）
 //   记事本 代价.txt：内容         写进指定文件；打开 记事本 代价.txt 切到它
 //   放进回收站 代价.txt|内容      回收站里多一个文件，鼠标双击 代价.txt 打开
 //   打了又删：台词                在聊天框里打完又删掉，不发出去
-//   帖子 标题|正文                论坛里出现一个新帖
+//   帖子 标题|正文 停留=1         论坛里出现一个新帖，停留秒数可选
 //   打开网页 http://127.0.0.1:5173/ 标题=我的作品 停留=15
 //                                在 IE 窗口里嵌入本地作品（只支持 127.0.0.1），
 //                                停留 N 秒后自动关窗；写「等待点击」则停住，
@@ -74,10 +75,11 @@ export type Step =
   | { kind: "presence"; peer: string; online: boolean }
   | { kind: "avatar"; peer: string; look: AvatarLook }
   | { kind: "fan"; level: "off" | "low" | "high" }
-  | { kind: "caption"; text: string }
+  // over: the script carries on while this line is still being spoken.
+  | { kind: "caption"; text: string; over?: boolean }
   | { kind: "notepad"; text: string; file?: string }
   | { kind: "recycle"; file: string; text: string }
-  | { kind: "bbs"; title: string; body: string }
+  | { kind: "bbs"; title: string; body: string; staySecs: number }
   | { kind: "web"; url: string; title: string; staySecs: number | null; waitClick: boolean }
   | { kind: "camera"; win: WinId | null; scale: number | null }
   | { kind: "card"; title: string; sub: string; staySecs: number }
@@ -293,16 +295,20 @@ export function parseScript(source: string, apps: Apps = DEFAULT_WORLD.apps): Pa
     m = line.match(/^打了又删\s*[:：]\s*(.+)$/);
     if (m) return void steps.push({ kind: "erase", text: (m[1] ?? "").replace(/\\n/g, "\n") });
 
-    m = line.match(/^(?:旁白|字幕)\s*[:：]\s*(.+)$/);
-    if (m) return void steps.push({ kind: "caption", text: m[1] ?? "" });
+    m = line.match(/^(?:旁白|字幕)(\s*同时)?\s*[:：]\s*(.+)$/);
+    if (m) return void steps.push({ kind: "caption", text: m[2] ?? "", ...(m[1] ? { over: true } : {}) });
 
     m = line.match(notepadLine);
     if (m) return void steps.push({ kind: "notepad", text: (m[2] ?? "").replace(/\\n/g, "\n"), ...(m[1] ? { file: m[1] } : {}) });
 
-    m = line.match(/^帖子\s+(.+)$/);
+    m = line.match(/^帖子\s+(.+?)(?:\s+停留[=：]?([\d.]+)秒?)?$/);
     if (m) {
       const [title, ...rest] = (m[1] ?? "").split("|");
-      return void steps.push({ kind: "bbs", title: (title ?? "").trim(), body: rest.join("|").trim() });
+      const post = { title: (title ?? "").trim(), body: rest.join("|").trim() };
+      const staySecs = m[2]
+        ? Math.min(30, Math.max(0.2, parseFloat(m[2])))
+        : Math.min(3.5, 1.2 + (post.title.length + post.body.length) * 0.045);
+      return void steps.push({ kind: "bbs", ...post, staySecs });
     }
 
     m = line.match(/^音效\s*(\S+)$/);
@@ -337,6 +343,7 @@ export function captionSecs(text: string, voiceSecs = 0): number {
 
 export function estimateSecs(steps: Step[], voiceSecs: (text: string) => number = () => 0): number {
   let total = 0;
+  let spoken = 0; // when the 旁白 同时 line still being spoken ends
   for (const s of steps) {
     switch (s.kind) {
       case "boot": total += 2.6; break;
@@ -349,9 +356,14 @@ export function estimateSecs(steps: Step[], voiceSecs: (text: string) => number 
       case "me": case "send": total += 0.85 + s.text.length * 0.095; break;
       case "erase": total += 1.3 + s.text.length * 0.14; break;
       case "oicq": total += 1.1 + s.text.length * 0.055; break;
-      case "caption": total += captionSecs(s.text, voiceSecs(s.text)); break;
+      case "caption": {
+        const ends = Math.max(total, spoken) + captionSecs(s.text, voiceSecs(s.text));
+        total = s.over ? Math.max(total, spoken) : ends;
+        spoken = ends;
+        break;
+      }
       case "notepad": total += 0.5 + s.text.length * 0.065; break;
-      case "bbs": total += Math.min(3.5, 1.2 + (s.title.length + s.body.length) * 0.045); break;
+      case "bbs": total += s.staySecs; break;
       case "web": total += 1.2 + (s.waitClick ? 10 : (s.staySecs ?? 0)); break;
       case "camera": total += 1.0; break;
       case "card": total += s.staySecs + 0.45; break;
@@ -400,6 +412,8 @@ OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
 旁白：台词           底部抖音字幕条，黑屏/蓝屏时也显示，
                      下一句对话开始后自动淡出；
                      有配音时会念出来
+旁白 同时：台词      边念边往下演，不等念完；
+                     念完之前不会开始下一句旁白
 记事本：内容         在记事本逐字打出，\\n 换行，
                      每条指令之间自动空一行
 记事本 代价.txt：内容  写进指定的文件，每个文件各自独立；
@@ -409,7 +423,8 @@ OICQ 老爸：台词      对方发消息，自动弹窗口+嘀嘀声
                      回收站图标变满，里面多一个能打开的文件；
                      「打开 / 关闭 / 镜头 回收站」也能用
 鼠标双击 代价.txt    在回收站里双击打开这个文件
-帖子 标题|正文       论坛里出现新帖
+帖子 标题|正文       论坛里出现新帖，末尾可以写 停留=1，
+                     不写按字数自动停 1.2–3.5 秒
 打开网页 http://127.0.0.1:5173/ 标题=我的作品 停留=15
                      在 IE 窗口里展示你本地跑的网页/游戏，
                      停留 15 秒后自动关窗、剧情继续

@@ -1195,6 +1195,8 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
   // How far the last wait overran, repaid by the next one, so timer
   // granularity doesn't stretch every typed character.
   const overrunRef = useRef(0);
+  // Settles when the narration line being spoken over the action has ended.
+  const spokenRef = useRef<Promise<unknown>>(Promise.resolve());
 
   const resetStage = useCallback(() => {
     setStage(idleStage(world));
@@ -1233,6 +1235,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
     if (!caption || captionLeaving) return;
     const current = (s: StageState) => s.captionSeq === captionSeq;
     if (await sleep(900, run) === false) return;
+    await spokenRef.current;
     setStage((s) => (current(s) ? { ...s, captionLeaving: true } : s));
     if (await sleep(300, run) === false) return;
     setStage((s) => (current(s) ? { ...s, caption: "", captionLeaving: false } : s));
@@ -1288,9 +1291,15 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
           camera: s.camera?.win === step.win ? null : s.camera,
         }));
         return wait(350, run);
-      case "caption":
+      case "caption": {
+        await spokenRef.current;
+        if (!alive()) return false;
         setStage((s) => ({ ...s, caption: step.text, captionSeq: s.captionSeq + 1, captionLeaving: false }));
-        return wait(captionSecs(step.text, playVoice(voices[step.text]?.url ?? "")) * 1000, run);
+        const ms = captionSecs(step.text, playVoice(voices[step.text]?.url ?? "")) * 1000;
+        if (!step.over) return wait(ms, run);
+        spokenRef.current = sleep(ms, run);
+        return true;
+      }
       case "clock":
         setStage((s) => ({ ...s, clock: step.label }));
         return wait(120, run);
@@ -1408,7 +1417,7 @@ function Player({ loaded, picker }: { loaded: LoadedShow; picker: ReactNode }) {
         sfx.click();
         const id = msgIdRef.current++;
         setStage((s) => ({ ...s, posts: [...s.posts, { id, title: step.title, body: step.body }] }));
-        return wait(Math.min(3500, 1200 + (step.title.length + step.body.length) * 45), run);
+        return wait(step.staySecs * 1000, run);
       }
       case "web": {
         const closedBefore = workClosedRef.current;

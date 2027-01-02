@@ -36,7 +36,7 @@ def narration(show: Path) -> list[str]:
     lines: dict[str, None] = {}
     for episode in json.loads(manifest.read_text("utf-8"))["episodes"]:
         for line in (show / episode["file"]).read_text("utf-8").splitlines():
-            m = re.match(r"\s*旁白\s*[：:]\s*(.+?)\s*$", line)
+            m = re.match(r"\s*旁白(?:\s*同时)?\s*[：:]\s*(.+?)\s*$", line)
             if m:
                 lines[m[1]] = None
     return list(lines)
